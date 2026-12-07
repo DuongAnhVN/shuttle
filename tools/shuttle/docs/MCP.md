@@ -284,6 +284,26 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   frame or tab death).
 - **`cancel-captcha-challenge {challengeId}`**: releases the button, answers the running solve `error/cancelled`,
   unlocks the tab: `{ok:true, state}`.
+- **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual
+  `RecheckChallenge` source/screenshot paths (`scroll=false`). Does not collect, solve, send input, change challenge
+  status/revision or emit events. The request-time detector hook is skipped. Production recheck stays fail-fast;
+  diagnostic mode continues across background, piece, handle and track, returning `roles` keyed by those names:
+  `source` (fixed source enum or `none`), `failureStage` (empty on success), `encodedBytesEqual` (bool or null),
+  `decodedPixelsEqual` (always null), and `geometryDelta` ({x,y,width,height} in CSS px or null).
+  Fixed stages: `not-captured`, `stored-image-unreadable`, `bad-selector`, `missing`, `hidden`, `moved`,
+  `layout-unavailable`, `source-read-failed`, `source-empty`, `source-decode-failed`, `screenshot-read-failed`,
+  `encoded-bytes-changed`, `timeout`, `frame-gone`. A role retains its first failing stage even if byte comparison
+  also fails; the top-level reason follows the production category precedence. Equality is over encoded bytes
+  using the existing internal SHA comparison, not visual equivalence. No images, base64, hashes, selectors, URLs,
+  page errors or credentials are returned. `decodedPixelsComparison:"not-comparable"` explicitly means no decoded
+  comparison was attempted: the bounded probe reuses the encoded recheck rather than adding general image decoding.
+  Also returns snapshot `stateRevision`, `capturedAtMs`, request `startedAtMs`/`finishedAtMs`, completion-time
+  `captureAgeMs`, `fresh`, `reason`, and `acted:false`. At most two calls browser-wide, each with the existing 10 s
+  recheck deadline and document/tab lifetime guards. Refuses busy/capturing, absent capture, or invalid target/frame.
+  Concurrent detector activity may independently replace/retire the snapshot; the diagnostic compares its copied
+  capture, not a newly collected one. Run the scoped diagnostic section in `smoke-captcha-detect.mjs` on a fresh
+  headless smoke profile: stable canvas/screenshot roles, two changed canvas roles, no input and unchanged capture,
+  rule status and event ring. Native build/runtime validation is still required on a supported host.
 - **Tab lock**: while a challenge is `solving`/`executing`/`verifying`, the mutating page tools (click, dblclick,
   hover, fill, type, press, select, check, uncheck, scroll, open, back, forward, reload, eval, state-load, and `find`
   when its action is click/fill/check/hover) and session CDP
@@ -299,12 +319,13 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
 - `challengeId` is opaque (`ch_<hex>`), one per live (tab, frame, widget) instance; an image change re-fires
   `challenge-ready` for the SAME id with `stateRevision` + 1; a solve with an older revision, or a fresh digest that
   differs from the stored one, is `stale` (`acted:false`). A gone widget/frame/tab speaks `challenge-gone`.
-- Access class: all seven CAPTCHA tools require an admin in multi-profile mode because the registry is browser-wide;
+- Access class: all CAPTCHA tools require an admin in multi-profile mode because the registry is browser-wide;
   legacy single-profile mode remains unchanged.
 - Observation: leased tabs are observed at lease creation and forgotten on lease removal; request-time observation
   remains a fallback.
 - Probe: `smoke-captcha-detect.mjs` (fixtures on two local ports; no sidecar, and no CDP is used by the feature
-  itself — the probe only uses session CDP to prove the tab lock refuses input).
+  itself — the probe uses session CDP to prove the tab lock refuses input, mutate the diagnostic canvas fixture,
+  and read its input counter).
 
 ## Isolated Chromium Profiles (`--shuttle-isolated-profiles`, lane B2, not yet compiled)
 

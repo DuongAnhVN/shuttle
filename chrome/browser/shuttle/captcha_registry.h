@@ -149,6 +149,8 @@ class CaptchaRegistry {
   // --- Challenges (get / solve / cancel) -------------------------------------
 
   void GetChallenge(const std::string& challenge_id, ToolCallback callback);
+  // Read-only snapshot comparison; never starts capture, solve or events.
+  void DiagnoseRecheck(const std::string& challenge_id, ToolCallback callback);
   // Validates and answers the contract's Outcome; `args` are the tool's
   // arguments. The solve refuses (outcome stale / error, acted false) when
   // the revision is older, the frame is gone, the fresh digest differs (no
@@ -277,6 +279,8 @@ class CaptchaRegistry {
       pending_detach_;
 
   std::map<std::string, std::unique_ptr<Challenge>> challenges_;
+  // UI-thread admission cap, independent of challenge state/locks.
+  int diagnostics_in_flight_ = 0;
 
   std::deque<base::DictValue> events_;  // oldest first, <= kRingSize
   int64_t next_event_seq_ = 1;

@@ -11,7 +11,7 @@
 namespace shuttle {
 namespace captcha_tools {
 
-// The seven /mcp tools of the native CAPTCHA detection (contract section 2;
+// The /mcp tools of the native CAPTCHA detection (contract section 2;
 // docs: tools/shuttle/docs/MCP.md). Same access class as create-agent and
 // set-fingerprint: they ride the MCP endpoint's own authorization (the
 // access token; over the network, admin) and are registered in the kTools
@@ -65,6 +65,9 @@ void WaitCaptchaEventsTool(const ToolContext& context,
 void GetCaptchaChallengeTool(const ToolContext& context,
                              const base::DictValue& args,
                              ToolCallback callback);
+void DiagnoseCaptchaRecheckTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback);
 void SolveCaptchaChallengeTool(const ToolContext& context,
                                const base::DictValue& args,
                                ToolCallback callback);

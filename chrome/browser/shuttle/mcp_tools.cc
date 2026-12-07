@@ -1738,6 +1738,13 @@ constexpr Tool kTools[] = {
      "frame viewport at capture), frameUrl}. Errors: challenge-not-found, "
      "challenge-gone, challenge-capturing.",
      captcha_tools::kChallengeIdArgs, &captcha_tools::GetCaptchaChallengeTool},
+    {"diagnose-captcha-recheck",
+     "Read-only metadata comparison against a stored CAPTCHA capture. Uses "
+     "the actual recheck source/screenshot paths without scrolling or input; "
+     "reports all four roles, fixed failure stages, encoded-byte equality "
+     "and geometry deltas. No images, hashes or URLs. Decoded-pixel equality "
+     "is null/not-comparable. At most two calls, with a 10 second deadline.",
+     captcha_tools::kChallengeIdArgs, &captcha_tools::DiagnoseCaptchaRecheckTool},
     {"solve-captcha-challenge",
      "Attempt one puzzle-slide solve {challengeId, stateRevision, "
      "solution.slideXProportion, verifyTimeoutMs?, deadlineMs?}: rechecks "

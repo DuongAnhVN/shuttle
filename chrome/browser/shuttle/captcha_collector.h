@@ -11,6 +11,7 @@
 
 #include "base/functional/callback.h"
 #include "base/types/expected.h"
+#include "base/values.h"
 
 namespace content {
 class RenderFrameHost;
@@ -117,6 +118,9 @@ struct RecheckResult {
   // bad-selector -> missing -> hidden -> moved -> image-changed
   // ("frame-gone" when the frame or tab dies mid-recheck).
   std::string reason;
+  // Metadata only, populated exclusively by diagnostic mode. No image data,
+  // hashes, selectors or page-provided strings are exposed.
+  base::DictValue diagnostic;
 };
 
 // Is the challenge still what the page shows? Cheap re-read: no scroll, the
@@ -131,10 +135,14 @@ struct RecheckResult {
 // (Manager: "a plan is never trusted on doubt"), "frame-gone" when it is
 // not. `callback` always runs exactly once, asynchronously on the UI task
 // runner (never inline, so a frame-death teardown cannot be re-entered).
+// `diagnostic` retains metadata for every captured role instead of stopping
+// at the first mismatch. It uses the same reads/deadline, without collection,
+// input or scrolling. Decoded-pixel comparison is deliberately unavailable.
 void RecheckChallenge(content::RenderFrameHost* frame,
                       const CaptchaBindingSpec& binding,
                       const CollectedChallenge& collected,
-                      base::OnceCallback<void(RecheckResult)> callback);
+                      base::OnceCallback<void(RecheckResult)> callback,
+                      bool diagnostic = false);
 
 }  // namespace shuttle
 

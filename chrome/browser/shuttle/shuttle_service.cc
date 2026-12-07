@@ -520,7 +520,10 @@ void ShuttleService::HandleMcpRequest(const std::string& host,
   // CAPTCHA native detection: keep the detectors of this Profile's leased
   // tabs attached while rules are set (no-op otherwise). The Manager speaks
   // MCP for everything around a challenge, so every request is the hook.
-  CaptchaRegistry::Get().ObserveProfile(this);
+  // The diagnostic must not attach/probe detectors or trigger collection.
+  if (!name || *name != "diagnose-captcha-recheck") {
+    CaptchaRegistry::Get().ObserveProfile(this);
+  }
   if (const std::string working =
           arguments ? TouchSessionOf(*arguments) : std::string();
       !working.empty()) {
@@ -574,7 +577,8 @@ void ShuttleService::HandleMcpRequest(const std::string& host,
   constexpr std::string_view kBrowserWideCaptchaTools[] = {
       "set-captcha-rules", "get-captcha-rules", "probe-captcha",
       "wait-captcha-events", "get-captcha-challenge",
-      "solve-captcha-challenge", "cancel-captcha-challenge"};
+      "solve-captcha-challenge", "cancel-captcha-challenge",
+      "diagnose-captcha-recheck"};
   if (BrowserProfileRouter::Get() && !admin &&
       std::ranges::find(kBrowserWideCaptchaTools, *name) !=
           std::ranges::end(kBrowserWideCaptchaTools)) {

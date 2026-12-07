@@ -564,6 +564,64 @@ void CaptchaRegistry::TrimChallenges() {
 
 // --- Solve / cancel --------------------------------------------------------------
 
+void CaptchaRegistry::DiagnoseRecheck(const std::string& challenge_id,
+                                    ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const auto it = challenges_.find(challenge_id);
+  if (it == challenges_.end() || !IsLiveState(it->second->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone"));
+    return;
+  }
+  const Challenge& challenge = *it->second;
+  if (diagnostics_in_flight_ >= 2 || IsBusyState(challenge.state) ||
+      challenge.collect_in_flight) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  if (!challenge.collected) {
+    std::move(callback).Run(ToolResult::Error("capture-unavailable"));
+    return;
+  }
+  // Resolve the leased target again before using the saved raw tab pointer.
+  content::WebContents* contents = SessionManager::FindTab(challenge.target_id);
+  content::RenderFrameHost* frame =
+      contents && contents == challenge.contents
+          ? FindFrame(contents, challenge.frame_key)
+          : nullptr;
+  if (!frame || !frame->IsRenderFrameLive() || !frame->IsActive()) {
+    std::move(callback).Run(ToolResult::Error("frame-gone"));
+    return;
+  }
+  ++diagnostics_in_flight_;
+  RecheckChallenge(
+      frame, ToBindingSpec(challenge.rule), *challenge.collected,
+      base::BindOnce(
+          [](base::WeakPtr<CaptchaRegistry> registry, std::string id,
+             int64_t revision, int64_t captured_at, ToolCallback callback,
+             RecheckResult result) {
+            if (!registry) {
+              return;
+            }
+            --registry->diagnostics_in_flight_;
+            base::DictValue value = std::move(result.diagnostic);
+            value.Set("challengeId", id);
+            value.Set("stateRevision", static_cast<int>(revision));
+            value.Set("capturedAtMs", static_cast<double>(captured_at));
+            value.Set(
+                "captureAgeMs",
+                std::max(0.0, base::Time::Now().InMillisecondsFSinceUnixEpoch() -
+                                  captured_at));
+            value.Set("fresh", result.fresh);
+            value.Set("reason", result.reason);
+            value.Set("acted", false);
+            std::move(callback).Run(
+                ToolResult::Json(base::Value(std::move(value))));
+          },
+          weak_factory_.GetWeakPtr(), challenge.id, challenge.state_revision,
+          challenge.captured_at_ms, std::move(callback)),
+      /*diagnostic=*/true);
+}
+
 void CaptchaRegistry::SolveChallenge(const base::DictValue& args,
                                      ToolCallback callback) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);

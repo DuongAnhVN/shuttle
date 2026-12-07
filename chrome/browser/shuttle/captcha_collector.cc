@@ -104,6 +104,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/isolated_world_ids.h"
@@ -1056,22 +1057,49 @@ class RecheckSession final : public FrameReadTask {
                  content::RenderFrameHost* frame,
                  CaptchaBindingSpec binding,
                  CollectedChallenge collected,
-                 base::OnceCallback<void(RecheckResult)> callback)
+                 base::OnceCallback<void(RecheckResult)> callback,
+                 bool diagnostic)
       : FrameReadTask(contents, frame),
         binding_(std::move(binding)),
         collected_(std::move(collected)),
-        callback_(std::move(callback)) {}
+        callback_(std::move(callback)),
+        diagnostic_(diagnostic),
+        document_(frame->GetWeakDocumentPtr()) {}
 
   RecheckSession(const RecheckSession&) = delete;
   RecheckSession& operator=(const RecheckSession&) = delete;
 
   void Start() {
     ArmSessionTimeout();
+    if (diagnostic_) {
+      started_at_ = base::Time::Now();
+      for (const char* name : {"background", "piece", "handle", "track"}) {
+        base::DictValue row;
+        const auto image = collected_.images.find(name);
+        // Source is an internal enum, never a page-provided string.
+        const std::string source = image == collected_.images.end()
+                                       ? "none"
+                                       : image->second.source;
+        row.Set("source",
+                source == "img" || source == "canvas" ||
+                        source == "background" || source == "screenshot"
+                    ? source
+                    : "none");
+        row.Set("failureStage", "not-captured");
+        row.Set("encodedBytesEqual", base::Value());
+        row.Set("decodedPixelsEqual", base::Value());
+        row.Set("geometryDelta", base::Value());
+        diagnostics_.Set(name, std::move(row));
+      }
+    }
     // Only roles the challenge actually captured (Manager recheck filter).
     for (const auto& [name, selector] : BindingRoles(binding_)) {
       if (collected_.geometry.contains(name) ||
           collected_.images.contains(name)) {
         roles_.emplace(name, selector);
+        if (diagnostic_ && diagnostics_.FindDict(name)) {
+          diagnostics_.FindDict(name)->Set("failureStage", "pending");
+        }
       }
     }
     if (roles_.empty()) {
@@ -1081,6 +1109,10 @@ class RecheckSession final : public FrameReadTask {
     for (const auto& [name, image] : collected_.images) {
       std::optional<std::string> bytes = DecodeBase64(image.b64);
       if (!bytes) {
+        if (diagnostic_) {
+          RecordFailure(name, "stored-image-unreadable", "image-changed");
+          continue;
+        }
         Finish("image-changed");  // the stored picture is unreadable
         return;
       }
@@ -1098,10 +1130,76 @@ class RecheckSession final : public FrameReadTask {
     // "image-changed" is the least misleading existing reason while the
     // frame is alive (see the file note); a dead frame is frame-gone anyway
     // through ReportGone.
+    if (diagnostic_) {
+      MarkPending("timeout");
+      Finish(first_reason_.empty() ? "image-changed" : first_reason_);
+      return;
+    }
     Finish(frame() ? "image-changed" : "frame-gone");
   }
 
+  void RecordFailure(const std::string& name, const std::string& stage,
+                     const std::string& reason) {
+    if (auto* row = diagnostics_.FindDict(name)) {
+      const std::string* previous = row->FindString("failureStage");
+      if (previous && (*previous == "pending" || previous->empty())) {
+        row->Set("failureStage", stage);
+      }
+    }
+    // Preserve production's fixed category precedence, independent of role
+    // iteration order; diagnostic-only failures map to image-changed.
+    const auto rank = [](const std::string& r) {
+      if (r == "frame-gone") {
+        return 0;
+      }
+      if (r == "bad-selector") {
+        return 1;
+      }
+      if (r == "missing") {
+        return 2;
+      }
+      if (r == "hidden") {
+        return 3;
+      }
+      if (r == "moved") {
+        return 4;
+      }
+      return 5;
+    };
+    if (first_reason_.empty() || rank(reason) < rank(first_reason_)) {
+      first_reason_ = reason;
+    }
+  }
+
+  void MarkPending(const std::string& stage) {
+    for (const auto& [name, selector] : roles_) {
+      auto* row = diagnostics_.FindDict(name);
+      if (row && row->FindString("failureStage") &&
+          *row->FindString("failureStage") == "pending") {
+        RecordFailure(name, stage,
+                      stage == "frame-gone" ? stage : "image-changed");
+      }
+    }
+  }
+
+  void ImageFailure(const std::string& role, const std::string& stage) {
+    if (!diagnostic_) {
+      Finish("image-changed");
+      return;
+    }
+    RecordFailure(role, stage, "image-changed");
+    std::erase(image_queue_, role);
+    NextImage();
+  }
+
   void RunMeasure() {
+    if (diagnostic_ && done_) {
+      return;
+    }
+    if (diagnostic_ && !document_.AsRenderFrameHostIfValid()) {
+      Finish("frame-gone");
+      return;
+    }
     if (!frame()) {
       Finish("frame-gone");
       return;
@@ -1120,8 +1218,66 @@ class RecheckSession final : public FrameReadTask {
       return;
     }
     MeasuredPage page = ParseMeasured(value, roles_);
+    if (diagnostic_ && !document_.AsRenderFrameHostIfValid()) {
+      Finish("frame-gone");
+      return;
+    }
     if (!page.ok) {
+      if (diagnostic_) {
+        MarkPending("layout-unavailable");
+      }
       Finish("missing");  // Manager: 'the page gave no layout'
+      return;
+    }
+    if (diagnostic_) {
+      // Unlike the production path, retain all roles after the first failure.
+      for (const auto& [name, role] : page.roles) {
+        const auto before = collected_.geometry.find(name);
+        if (role.bad) {
+          RecordFailure(name, "bad-selector", "bad-selector");
+        } else if (!role.measured) {
+          RecordFailure(name, "missing", "missing");
+        } else {
+          CaptchaBox box;
+          box.x = Rounded2(role.x);
+          box.y = Rounded2(role.y);
+          box.width = Rounded2(role.width);
+          box.height = Rounded2(role.height);
+          fresh_boxes_.emplace(name, box);
+          if (before != collected_.geometry.end()) {
+            const auto& old = before->second;
+            if (auto* row = diagnostics_.FindDict(name)) {
+              row->Set("geometryDelta",
+                       base::DictValue()
+                           .Set("x", role.x - old.x)
+                           .Set("y", role.y - old.y)
+                           .Set("width", role.width - old.width)
+                           .Set("height", role.height - old.height));
+            }
+            if (role.hidden) {
+              RecordFailure(name, "hidden", "hidden");
+            } else if (std::abs(role.x - old.x) > kGeometryTolerancePx ||
+                       std::abs(role.y - old.y) > kGeometryTolerancePx ||
+                       std::abs(role.width - old.width) > kGeometryTolerancePx ||
+                       std::abs(role.height - old.height) > kGeometryTolerancePx) {
+              RecordFailure(name, "moved", "moved");
+            }
+          }
+        }
+      }
+      for (const auto& [name, image] : collected_.images) {
+        image_queue_.push_back(name);
+      }
+      for (const auto& [name, selector] : roles_) {
+        if (!collected_.images.contains(name)) {
+          if (auto* row = diagnostics_.FindDict(name)) {
+            if (*row->FindString("failureStage") == "pending") {
+              row->Set("failureStage", "");
+            }
+          }
+        }
+      }
+      NextImage();
       return;
     }
     // The fixed reason order, role order = map order within each category.
@@ -1176,17 +1332,29 @@ class RecheckSession final : public FrameReadTask {
   }
 
   void NextImage() {
+    if (diagnostic_ &&
+        (!document_.AsRenderFrameHostIfValid() || !frame() ||
+         !frame()->IsActive())) {
+      Finish("frame-gone");
+      return;
+    }
     if (image_queue_.empty()) {
       // Every captured role re-read to the same picture hash. (Manager also
       // rebuilds the digest as a last check; with `src` pinned to null here
       // - see ComputeDigest - a role-by-role hash match makes the rebuilt
       // digest necessarily equal, so the extra pass is dropped.)
-      Finish("");
+      Finish(diagnostic_ ? first_reason_ : "");
       return;
     }
     const std::string role = image_queue_.front();
     const auto selector = roles_.find(role);
     if (selector == roles_.end()) {
+      if (diagnostic_) {
+        RecordFailure(role, "missing", "missing");
+        std::erase(image_queue_, role);
+        NextImage();
+        return;
+      }
       Finish("missing");
       return;
     }
@@ -1198,6 +1366,12 @@ class RecheckSession final : public FrameReadTask {
       // stored PNG (finding 9).
       const auto box = fresh_boxes_.find(role);
       if (box == fresh_boxes_.end()) {
+        if (diagnostic_) {
+          RecordFailure(role, "missing", "missing");
+          std::erase(image_queue_, role);
+          NextImage();
+          return;
+        }
         Finish("missing");
         return;
       }
@@ -1225,18 +1399,18 @@ class RecheckSession final : public FrameReadTask {
     // trusted on doubt.
     const base::DictValue* dict = value.GetIfDict();
     if (!dict || !dict->FindBool("ok").value_or(false)) {
-      Finish("image-changed");
+      ImageFailure(role, "source-read-failed");
       return;
     }
     const std::string* b64 = dict->FindString("b64");
     if (!b64 || b64->empty()) {
-      Finish("image-changed");
+      ImageFailure(role, "source-empty");
       return;
     }
     std::optional<std::string> bytes = DecodeBase64(*b64);
     if (!bytes ||
         bytes->size() > static_cast<size_t>(kMaxRoleImageBytes)) {
-      Finish("image-changed");
+      ImageFailure(role, "source-decode-failed");
       return;
     }
     CompareHash(role, ShaHex(*bytes));
@@ -1254,7 +1428,7 @@ class RecheckSession final : public FrameReadTask {
     if (!bytes) {
       // Manager: stale('image-changed', '<role> (the picture can no longer
       // be read)').
-      Finish("image-changed");
+      ImageFailure(role, "screenshot-read-failed");
       return;
     }
     CompareHash(role, ShaHex(*bytes));
@@ -1265,6 +1439,25 @@ class RecheckSession final : public FrameReadTask {
       return;
     }
     const auto old = old_hashes_.find(role);
+    if (diagnostic_) {
+      if (old != old_hashes_.end()) {
+        const bool equal = old->second == hash;
+        if (auto* row = diagnostics_.FindDict(role)) {
+          row->Set("encodedBytesEqual", equal);
+        }
+        if (!equal) {
+          RecordFailure(role, "encoded-bytes-changed", "image-changed");
+        }
+        if (auto* row = diagnostics_.FindDict(role)) {
+          if (*row->FindString("failureStage") == "pending") {
+            row->Set("failureStage", "");
+          }
+        }
+      }
+      std::erase(image_queue_, role);
+      NextImage();
+      return;
+    }
     if (old == old_hashes_.end() || old->second != hash) {
       Finish("image-changed");
       return;
@@ -1283,6 +1476,29 @@ class RecheckSession final : public FrameReadTask {
     RecheckResult result;
     result.fresh = reason.empty();
     result.reason = reason;
+    if (diagnostic_) {
+      if (!document_.AsRenderFrameHostIfValid() || !frame() ||
+          !frame()->IsActive()) {
+        result.fresh = false;
+        result.reason = "frame-gone";
+      }
+      if (result.reason == "frame-gone") {
+        MarkPending("frame-gone");
+      }
+      for (const auto& [name, selector] : roles_) {
+        if (auto* row = diagnostics_.FindDict(name)) {
+          if (*row->FindString("failureStage") == "pending") {
+            row->Set("failureStage", "");
+          }
+        }
+      }
+      result.diagnostic.Set("startedAtMs",
+                            started_at_.InMillisecondsFSinceUnixEpoch());
+      result.diagnostic.Set("finishedAtMs",
+                            base::Time::Now().InMillisecondsFSinceUnixEpoch());
+      result.diagnostic.Set("roles", std::move(diagnostics_));
+      result.diagnostic.Set("decodedPixelsComparison", "not-comparable");
+    }
     pending_ = std::move(result);
     content::GetUIThreadTaskRunner({})->PostTask(
         FROM_HERE, base::BindOnce(&RecheckSession::Deliver,
@@ -1307,6 +1523,11 @@ class RecheckSession final : public FrameReadTask {
   std::map<std::string, CaptchaBox> fresh_boxes_;
   std::vector<std::string> image_queue_;
   bool done_ = false;
+  const bool diagnostic_;
+  base::Time started_at_;
+  base::DictValue diagnostics_;
+  std::string first_reason_;
+  content::WeakDocumentPtr document_;
 
   base::WeakPtrFactory<RecheckSession> session_weak_factory_{this};
 };
@@ -1376,7 +1597,8 @@ void CollectChallenge(content::RenderFrameHost* frame,
 void RecheckChallenge(content::RenderFrameHost* frame,
                       const CaptchaBindingSpec& binding,
                       const CollectedChallenge& collected,
-                      base::OnceCallback<void(RecheckResult)> callback) {
+                      base::OnceCallback<void(RecheckResult)> callback,
+                      bool diagnostic) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   content::WebContents* contents =
       frame ? content::WebContents::FromRenderFrameHost(frame) : nullptr;
@@ -1385,7 +1607,7 @@ void RecheckChallenge(content::RenderFrameHost* frame,
     return;
   }
   auto* session = new RecheckSession(contents, frame, binding, collected,
-                                     std::move(callback));
+                                     std::move(callback), diagnostic);
   session->Start();
 }
 

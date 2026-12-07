@@ -100,6 +100,23 @@ async function startServers() {
   const framePort = frame.address().port;
   const main = await mk({
     '/main': () => page({ delay: 0 }),
+    // Canvas pixels can change without changing DOM identity/geometry, so
+    // the detector does not replace the stored capture during this probe.
+    '/diagnostic': () => page().replace(
+      /<img id="(bg|piece)" src="[^"]+" style="([^"]+)">/g,
+      '<canvas id="$1" width="300" height="120" style="$2"></canvas>') +
+      `<script>
+      window.inputCount = 0;
+      for (const type of ['pointerdown','pointermove','pointerup',
+                          'mousedown','mousemove','mouseup','keydown','wheel'])
+        document.addEventListener(type, () => ++window.inputCount, true);
+      window.changePictures = () => {
+        for (const id of ['bg', 'piece']) {
+          const c = document.getElementById(id), x = c.getContext('2d');
+          x.fillStyle = '#c30'; x.fillRect(0, 0, c.width, c.height);
+        }
+      };
+      </script>`,
     '/late': () => page({ delay: 1200 }),
     '/embed': () =>
       `<!doctype html><body style="margin:0"><iframe id="fr" width="440" ` +
@@ -166,16 +183,17 @@ const set = out(await call('set-captcha-rules', {
   revision: 1,
   rules: [
     rule('smoke-slide', { page: { hosts: ['127.0.0.1'], pathPrefixes: ['/main'] } }),
+    rule('smoke-diagnostic', { page: { hosts: ['127.0.0.1'], pathPrefixes: ['/diagnostic'] } }),
     rule('smoke-frame', { frame: { scope: 'iframe', hosts: ['127.0.0.1'],
                                    pathPrefixes: ['/frame'] } }),
     rule('smoke-late', { page: { hosts: ['127.0.0.1'], pathPrefixes: ['/late'] } }),
   ],
 }));
-if (!check('set-captcha-rules applied', set.ok === true && set.applied === 3 &&
+if (!check('set-captcha-rules applied', set.ok === true && set.applied === 4 &&
   set.revision === 1, JSON.stringify(set).slice(0, 160))) finish();
 const status = out(await call('get-captcha-rules', {}));
-check('get-captcha-rules status', status.revision === 1 && status.enabledCount === 3 &&
-  status.applied === 3, JSON.stringify(status).slice(0, 120));
+check('get-captcha-rules status', status.revision === 1 && status.enabledCount === 4 &&
+  status.applied === 4, JSON.stringify(status).slice(0, 120));
 const bad = out(await call('set-captcha-rules', {
   revision: 2,
   rules: [{ ...rule('bad', { page: { hosts: ['127.0.0.1'] } }),
@@ -196,6 +214,48 @@ await mcp('create-agent', { id: AGENT, name: 'Smoke captcha' }).catch(async (e) 
 await mcp('set-tab-viewport', { targetId, width: 800, height: 600 });
 
 // 3. Main-frame widget: ready -> probe -> challenge -> verified solve + lock.
+await mcp('navigate-tab', { targetId, url: `http://127.0.0.1:${portA}/diagnostic` });
+const diagnosticReady = await waitEvent(e => e.type === 'challenge-ready' &&
+  e.ruleId === 'smoke-diagnostic');
+if (check('diagnostic fixture captured', !!diagnosticReady.event)) {
+  const challengeId = diagnosticReady.event.challengeId;
+  const client = await cdp(`ws://127.0.0.1:${port}/devtools/page/${targetId}`);
+  const evaluate = async expression => {
+    const r = await client.send('Runtime.evaluate', { expression, returnByValue: true });
+    if (r.error || r.result?.exceptionDetails) throw new Error('fixture evaluation failed');
+    return r.result?.result?.value;
+  };
+  try {
+    const before = out(await call('get-captcha-challenge', { challengeId }));
+    const eventsBefore = out(await call('wait-captcha-events', { cursor: 0, waitMs: 0 }));
+    const rulesBefore = out(await call('get-captcha-rules', {}));
+    const stable = out(await call('diagnose-captcha-recheck', { challengeId }));
+    const roles = ['background', 'piece', 'handle', 'track'];
+    check('diagnostic stable: all roles compared without input',
+      stable.fresh === true && stable.acted === false && roles.every(role =>
+        stable.roles?.[role]?.encodedBytesEqual === true &&
+        stable.roles[role].decodedPixelsEqual === null &&
+        stable.roles[role].failureStage === ''));
+    await evaluate('window.changePictures()');
+    const changed = out(await call('diagnose-captcha-recheck', { challengeId }));
+    check('diagnostic continues after first changed role',
+      changed.fresh === false && changed.reason === 'image-changed' &&
+      ['background', 'piece'].every(role =>
+        changed.roles?.[role]?.encodedBytesEqual === false &&
+        changed.roles[role].failureStage === 'encoded-bytes-changed') &&
+      ['handle', 'track'].every(role => changed.roles?.[role]?.encodedBytesEqual === true));
+    check('diagnostic metadata excludes pictures and page identifiers',
+      !/"(?:b64|mime|url|frameUrl|hash|digest|selector)"/i.test(JSON.stringify(changed)) &&
+      changed.captureAgeMs >= 0 && changed.finishedAtMs >= changed.startedAtMs);
+    const after = out(await call('get-captcha-challenge', { challengeId }));
+    const eventsAfter = out(await call('wait-captcha-events', { cursor: 0, waitMs: 0 }));
+    check('diagnostic sends no input and leaves capture/events/rules untouched',
+      await evaluate('window.inputCount') === 0 &&
+      JSON.stringify(before) === JSON.stringify(after) &&
+      JSON.stringify(eventsBefore) === JSON.stringify(eventsAfter) &&
+      JSON.stringify(rulesBefore) === JSON.stringify(out(await call('get-captcha-rules', {}))));
+  } finally { client.close(); }
+}
 await mcp('navigate-tab', { targetId, url: `http://127.0.0.1:${portA}/main` });
 const ready = await waitEvent((e) => e.type === 'challenge-ready' && e.ruleId === 'smoke-slide');
 if (check('challenge-ready for the main-frame widget', !!ready.event,

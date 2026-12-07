@@ -142,6 +142,18 @@ void GetCaptchaChallengeTool(const ToolContext& context,
   CaptchaRegistry::Get().GetChallenge(*challenge_id, std::move(callback));
 }
 
+void DiagnoseCaptchaRecheckTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  if (args.size() != 1 || !id || id->empty()) {
+    std::move(callback).Run(BadArgument("only challengeId is required"));
+    return;
+  }
+  CaptchaRegistry::Get().DiagnoseRecheck(*id, std::move(callback));
+}
+
 void SolveCaptchaChallengeTool(const ToolContext& context,
                                const base::DictValue& args,
                                ToolCallback callback) {
