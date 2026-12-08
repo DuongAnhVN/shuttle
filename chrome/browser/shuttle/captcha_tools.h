@@ -76,6 +76,20 @@ inline constexpr char kResetCaptchaChallengeArgs[] = R"json({"type":"object","pr
   "waitMs":{"type":"integer","minimum":500,"maximum":15000,"description":"How long to wait for the stored background image bytes to change after the click (default 8000). The detector recollects on its own; nothing is collected by this tool."}},
   "required":["challengeId","selector"],"additionalProperties":false})json";
 
+// read-captcha-elements / capture-captcha-elements (ITEM 4/5): root-scoped
+// numeric reads and validated element pictures of arbitrary selectors.
+inline constexpr char kReadCaptchaElementsArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge whose frame and detect.root scope the read."},
+  "selectors":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512},"description":"CSS selectors resolved with root.querySelectorAll inside the challenge frame, never document; a match outside the root is not returned."},
+  "all":{"type":"boolean","description":"Enumerate every match of each selector (default false: only match index 0)."}},
+  "required":["challengeId","selectors"],"additionalProperties":false})json";
+
+inline constexpr char kCaptureCaptchaElementsArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge whose frame and detect.root scope the capture."},
+  "selectors":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512},"description":"CSS selectors resolved with root.querySelectorAll inside the challenge frame, never document."},
+  "mode":{"type":"string","enum":["rendered","source"],"description":"rendered (default): CopyFromSurface of each element's box; source: the element's canvas/img bytes. Caps: <=8 elements, <=1024x1024 CSS px at DPR<=2, <=2 MB per PNG, <=8 MB per call, <=30 calls/minute."}},
+  "required":["challengeId","selectors"],"additionalProperties":false})json";
+
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
                          const base::DictValue& args,
@@ -107,6 +121,12 @@ void FinishCaptchaCrawlTool(const ToolContext& context,
 void ResetCaptchaChallengeTool(const ToolContext& context,
                                const base::DictValue& args,
                                ToolCallback callback);
+void ReadCaptchaElementsTool(const ToolContext& context,
+                             const base::DictValue& args,
+                             ToolCallback callback);
+void CaptureCaptchaElementsTool(const ToolContext& context,
+                                const base::DictValue& args,
+                                ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);

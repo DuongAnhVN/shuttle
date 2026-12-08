@@ -113,6 +113,9 @@ enum class CollectError {
   kCaptureFailed,  // required role missing/hidden/unreadable, or no layout
   kBadSelector,    // a selector threw in querySelector (not valid CSS)
   kFrameGone,      // the frame or its tab died mid-capture
+  // read-captcha-elements / capture-captcha-elements caps (ITEM 4/5)
+  kTooManyElements,  // more matches than the caller may capture at once
+  kElementTooLarge,  // a box or the call exceeds the size cap
 };
 
 using CollectCallback =
@@ -166,6 +169,77 @@ void RecheckChallenge(content::RenderFrameHost* frame,
                       const CollectedChallenge& collected,
                       base::OnceCallback<void(RecheckResult)> callback,
                       bool diagnostic = false);
+
+// --- Element reads and captures (ITEM 4 / ITEM 5) ---------------------------
+
+// One matched element of one selector, NUMBERS ONLY (no text, attributes, src
+// or HTML ever crosses this boundary): `selector_index`/`index` locate the
+// match, `count` is how many the selector matched, `canvas_hash` is a short
+// bounded canvas signature (empty for non-canvases) and `img_src_len` the
+// image source length (0 for non-images).
+struct CaptchaElementRef {
+  CaptchaElementRef();
+  CaptchaElementRef(const CaptchaElementRef&);
+  CaptchaElementRef& operator=(const CaptchaElementRef&);
+  CaptchaElementRef(CaptchaElementRef&&);
+  CaptchaElementRef& operator=(CaptchaElementRef&&);
+  ~CaptchaElementRef();
+  int selector_index = 0;
+  int index = 0;
+  int count = 0;
+  CaptchaBox box;
+  double angle_deg = 0.0;  // from the computed transform matrix
+  bool visible = false;
+  std::string canvas_hash;
+  int img_src_len = 0;
+};
+
+// Root-scoped element read: `root_selector`'s matches only (root.querySelector-
+// All inside the frame, never document). `all` enumerates every match, else only
+// index 0 of each selector. Answers kBadSelector when a selector throws and
+// kFrameGone when the frame dies.
+using ReadElementsCallback = base::OnceCallback<void(
+    base::expected<std::vector<CaptchaElementRef>, CollectError>)>;
+void ReadCaptchaElements(content::RenderFrameHost* frame,
+                         const std::string& root_selector,
+                         const std::vector<std::string>& selectors,
+                         bool all,
+                         ReadElementsCallback callback);
+
+// One captured element picture (the only place element bytes leave the
+// browser, like get-captcha-challenge).
+struct CaptchaElementImage {
+  CaptchaElementImage();
+  CaptchaElementImage(const CaptchaElementImage&);
+  CaptchaElementImage& operator=(const CaptchaElementImage&);
+  CaptchaElementImage(CaptchaElementImage&&);
+  CaptchaElementImage& operator=(CaptchaElementImage&&);
+  ~CaptchaElementImage();
+  int selector_index = 0;
+  int index = 0;
+  std::string mime;
+  std::string b64;
+  int width = 0;
+  int height = 0;
+  std::string source;  // "img" | "canvas" | "screenshot"
+};
+
+// Captures at most kMaxCaptchaCaptureElements matched elements of `selectors`
+// (root-scoped), rendered (CopyFromSurface of the box) or from their own source
+// bytes (canvas/img), validating every decoded PNG against the 2 MB per-image
+// and 8 MB per-call caps. Refuses kTooManyElements above the element cap and
+// kElementTooLarge for a box over 1024x1024 CSS px (or dpr > 2).
+inline constexpr int kMaxCaptchaCaptureElements = 8;
+inline constexpr int kMaxCaptchaCapturePx = 1024;
+inline constexpr size_t kMaxCaptchaCaptureImageBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxCaptchaCaptureCallBytes = 8 * 1024 * 1024;
+using CaptureElementsCallback = base::OnceCallback<void(
+    base::expected<std::vector<CaptchaElementImage>, CollectError>)>;
+void CaptureCaptchaElements(content::RenderFrameHost* frame,
+                            const std::string& root_selector,
+                            const std::vector<std::string>& selectors,
+                            const std::string& mode,
+                            CaptureElementsCallback callback);
 
 }  // namespace shuttle
 

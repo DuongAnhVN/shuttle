@@ -6,11 +6,13 @@
 #define CHROME_BROWSER_SHUTTLE_CAPTCHA_RULES_H_
 
 #include <cstddef>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "base/time/time.h"
 #include "base/values.h"
 
 namespace shuttle {
@@ -201,6 +203,14 @@ inline constexpr double kMaxCaptchaRootViewportFraction = 0.6;
 // sha256 of CanonicalRuleJson(rule), lowercase hex, first 16 chars: the
 // challenge's rule identity for events and outcomes.
 std::string CaptchaRuleHash(const CaptchaRule& rule);
+
+// A sliding-window call limiter (ITEM 4/5): true when fewer than `max` calls
+// were recorded in the last `window`; a permitted call is recorded, a refused
+// one is not. Pure (base only), so the read/capture caps are unit tested.
+bool CaptchaRateAllow(std::deque<base::TimeTicks>* calls,
+                      base::TimeTicks now,
+                      base::TimeDelta window,
+                      size_t max);
 
 // Whether any host of `match` hits `host` and (when path_prefixes is non-
 // empty) `path` starts with one of its prefixes. Empty path_prefixes = any

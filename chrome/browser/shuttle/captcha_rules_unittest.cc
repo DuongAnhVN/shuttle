@@ -626,7 +626,6 @@ TEST(CaptchaRulesRootSanityTest, PageContainersAndOversizedRootsAreRefused) {
 }
 
 // --- ruleHash (ITEM 3) ---------------------------------------------------------------
-
 TEST(CaptchaRulesHashTest, IsStableSixteenLowercaseHex) {
   CaptchaRule rule;
   std::string error;
@@ -667,6 +666,35 @@ TEST(CaptchaRulesHashTest, PuzzleSlideCanonicalIdentityIsPinned) {
           &rule, &error))
       << error;
   EXPECT_EQ(CaptchaRuleHash(rule), "3d09f2f279440594");
+}
+
+// --- CaptchaRateAllow (ITEM 4/5 caps) -------------------------------------------------
+
+TEST(CaptchaRulesRateTest, SlidingWindowCapsAndRecovers) {
+  std::deque<base::TimeTicks> calls;
+  const base::TimeTicks t0 = base::TimeTicks() + base::Seconds(1000);
+  // Three calls per second: the fourth in the same instant is refused and is
+  // NOT recorded (a refused call must not eat someone else's slot).
+  EXPECT_TRUE(CaptchaRateAllow(&calls, t0, base::Seconds(1), 3));
+  EXPECT_TRUE(CaptchaRateAllow(&calls, t0, base::Seconds(1), 3));
+  EXPECT_TRUE(CaptchaRateAllow(&calls, t0, base::Seconds(1), 3));
+  EXPECT_FALSE(CaptchaRateAllow(&calls, t0, base::Seconds(1), 3));
+  // Just before the window slides: still full.
+  EXPECT_FALSE(CaptchaRateAllow(&calls, t0 + base::Milliseconds(999),
+                                base::Seconds(1), 3));
+  // One second after the first three: they have left the window.
+  EXPECT_TRUE(
+      CaptchaRateAllow(&calls, t0 + base::Seconds(1), base::Seconds(1), 3));
+  EXPECT_TRUE(
+      CaptchaRateAllow(&calls, t0 + base::Seconds(1), base::Seconds(1), 3));
+  EXPECT_TRUE(
+      CaptchaRateAllow(&calls, t0 + base::Seconds(1), base::Seconds(1), 3));
+  EXPECT_FALSE(
+      CaptchaRateAllow(&calls, t0 + base::Seconds(1), base::Seconds(1), 3));
+  // Degenerate inputs: refused, no recording.
+  EXPECT_FALSE(CaptchaRateAllow(nullptr, t0, base::Seconds(1), 3));
+  EXPECT_FALSE(CaptchaRateAllow(&calls, t0, base::Seconds(1), 0));
+  EXPECT_FALSE(CaptchaRateAllow(&calls, t0, base::TimeDelta(), 3));
 }
 
 }  // namespace

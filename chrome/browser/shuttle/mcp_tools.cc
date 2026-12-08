@@ -1800,13 +1800,36 @@ constexpr Tool kTools[] = {
      "it is clicked at its element centre through the trusted input path "
      "(never dragged). Then polls the challenge's stored background image "
      "bytes for up to waitMs (default 8000, 500..15000) while the detector "
-     "recollects on its own: {challengeId, clicked:true, changed:true|false, "
-     "waitedMs}. changed:true also when the challenge retired during the wait "
-     "(the widget re-mounted). No events, no capture, no status change. "
-     "Refuses challenge-not-found/challenge-gone/busy (a live solve or crawl "
-     "is never stolen).",
+     "recollects on its own: {challengeId, ruleHash, clicked:true, changed:"
+     "true|false, waitedMs}. changed:true also when the challenge retired "
+     "during the wait (the widget re-mounted). No events, no capture, no "
+     "status change. Refuses challenge-not-found/challenge-gone/busy (a live "
+     "solve or crawl is never stolen).",
      captcha_tools::kResetCaptchaChallengeArgs,
      &captcha_tools::ResetCaptchaChallengeTool,
+     /*captcha_privileged=*/true},
+    {"read-captcha-elements",
+     "Root-scoped numeric read of arbitrary selectors {challengeId, "
+     "selectors[1..8], all?}. Resolves root.querySelectorAll inside the "
+     "challenge frame (never document; a match outside the root is not "
+     "returned) and answers numbers only: {challengeId, ruleHash, "
+     "elements:[{selectorIndex, index, count, rect:{x,y,w,h}, angleDeg, "
+     "visible, canvasHash, imgSrcLen}]}. No text, attributes, src or HTML; no "
+     "input, no status change. <=10 calls/second per challenge (rate-limited).",
+     captcha_tools::kReadCaptchaElementsArgs,
+     &captcha_tools::ReadCaptchaElementsTool,
+     /*captcha_privileged=*/true},
+    {"capture-captcha-elements",
+     "Root-scoped pictures of up to 8 matched elements {challengeId, "
+     "selectors[1..8], mode? \"rendered\"|\"source\"}. rendered (default) is "
+     "CopyFromSurface of each element box; source is the element's canvas/img "
+     "bytes. Caps: <=8 elements (too-many-elements), <=1024x1024 CSS px at "
+     "DPR<=2 and <=2 MB per PNG, <=8 MB per call (element-too-large), <=30 "
+     "calls/minute (rate-limited). Answers {challengeId, ruleHash, images:"
+     "[{index, selectorIndex, mime, b64, width, height, source}]} - the only "
+     "element tool that returns images, like get-captcha-challenge.",
+     captcha_tools::kCaptureCaptchaElementsArgs,
+     &captcha_tools::CaptureCaptchaElementsTool,
      /*captcha_privileged=*/true},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "

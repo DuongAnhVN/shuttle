@@ -172,6 +172,12 @@ class CaptchaRegistry {
   // to change (the detector recollects on its own). Never drags, never emits
   // events, never starts a collection. Refuses gone/busy challenges.
   void ResetChallenge(const base::DictValue& args, ToolCallback callback);
+  // read-captcha-elements: root-scoped numeric read of arbitrary selectors
+  // (ITEM 4). No input, no status change, <=10 calls/second per challenge.
+  void ReadElements(const base::DictValue& args, ToolCallback callback);
+  // capture-captcha-elements: root-scoped rendered/source pictures of up to 8
+  // matched elements (ITEM 5), with the public size caps and <=30 calls/min.
+  void CaptureElements(const base::DictValue& args, ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -230,6 +236,10 @@ class CaptchaRegistry {
     std::string crawl_stop_reason;  // "limit" | "stopProportion"
     // 30 s safety release of a parked press whose finish call never came.
     base::OneShotTimer crawl_safety;
+    // Element-tool rate limiters (ITEM 4: <=10 reads/second; ITEM 5: <=30
+    // captures/minute, per challenge).
+    std::deque<base::TimeTicks> element_reads;
+    std::deque<base::TimeTicks> element_captures;
 
     base::WeakPtrFactory<Challenge> weak_factory{this};  // must stay last
   };
@@ -278,6 +288,11 @@ class CaptchaRegistry {
                       int wait_ms,
                       CaptchaExecResult result);
   void PollResetWait(std::shared_ptr<ResetWait> wait);
+
+  // The element tools' shared gate (ITEM 4/5): "" when usable, else the refusal
+  // slug; fills `frame` on success. Nothing page-provided is exposed.
+  std::string ElementToolProblem(Challenge* challenge,
+                                 content::RenderFrameHost** frame);
 
   Challenge* FindLiveChallenge(content::WebContents* contents,
                                const std::string& frame_key,

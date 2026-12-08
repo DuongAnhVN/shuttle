@@ -191,6 +191,20 @@ void ResetCaptchaChallengeTool(const ToolContext& context,
   CaptchaRegistry::Get().ResetChallenge(args, std::move(callback));
 }
 
+void ReadCaptchaElementsTool(const ToolContext& context,
+                             const base::DictValue& args,
+                             ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().ReadElements(args, std::move(callback));
+}
+
+void CaptureCaptchaElementsTool(const ToolContext& context,
+                                const base::DictValue& args,
+                                ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().CaptureElements(args, std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {

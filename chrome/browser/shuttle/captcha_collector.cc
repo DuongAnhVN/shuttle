@@ -345,8 +345,11 @@ constexpr char kSourceScriptBody[] = R"JS(;
   const MAX = 4194304;
   const MAXPX = 8388608;
   const why = [];
+  let root = null;
+  try { root = document.querySelector(ROOT); } catch (e) { return { ok: false, why: 'bad-selector' }; }
+  if (!root) return { ok: false, why: 'missing-root' };
   let el = null;
-  try { el = document.querySelector(SEL); } catch (e) { return { ok: false, why: 'bad-selector' }; }
+  try { el = root.querySelector(SEL); } catch (e) { return { ok: false, why: 'bad-selector' }; }
   if (!el) return { ok: false, why: 'missing' };
   const b64Of = (bytes) => {
     let bin = '';
@@ -431,9 +434,10 @@ constexpr char kSourceScriptBody[] = R"JS(;
   return { ok: false, why: why.length ? why.join(',') : 'no-image-source' };
 })())JS";
 
-std::string SourceScript(const std::string& selector) {
+std::string SourceScript(const std::string& root_selector,
+                         const std::string& selector) {
   return std::string(kSourceScriptHead) + JsonQuote(selector) +
-         kSourceScriptBody;
+         ";\n  const ROOT = " + JsonQuote(root_selector) + kSourceScriptBody;
 }
 
 // The frame's viewport origin inside its OWN widget's viewport, in CSS px:
@@ -1028,7 +1032,7 @@ class CollectSession final : public FrameReadTask {
                               session_weak_factory_.GetWeakPtr(), role));
       return;
     }
-    RunScript(SourceScript(roles_[role]),
+    RunScript(SourceScript(binding_.root, roles_[role]),
               base::BindOnce(&CollectSession::OnSourced,
                              session_weak_factory_.GetWeakPtr(), role));
   }
@@ -1565,7 +1569,7 @@ class RecheckSession final : public FrameReadTask {
                                           role));
       return;
     }
-    RunScript(SourceScript(selector->second),
+    RunScript(SourceScript(binding_.root, selector->second),
               base::BindOnce(&RecheckSession::OnSourced,
                              session_weak_factory_.GetWeakPtr(), role));
   }
@@ -1719,6 +1723,430 @@ class RecheckSession final : public FrameReadTask {
   base::WeakPtrFactory<RecheckSession> session_weak_factory_{this};
 };
 
+// ---------------------------------------------------------------- elements
+
+// Root-scoped element read (ITEM 4/5): every selector's matches are resolved
+// from the ROOT (never document), and each match answers NUMBERS ONLY (rect,
+// angle from the computed matrix, visibility, a short bounded canvas signature,
+// the image source length). `all` limits the list to index 0 per selector.
+std::string ElementReadScript(const std::string& root_selector,
+                              const std::vector<std::string>& selectors,
+                              bool all) {
+  std::string sels = "[";
+  for (size_t i = 0; i < selectors.size(); ++i) {
+    if (i) {
+      sels += ",";
+    }
+    sels += JsonQuote(selectors[i]);
+  }
+  sels += "]";
+  return "(() => { /*captcha-elements*/\n  const ROOT = " +
+         JsonQuote(root_selector) + ";\n  const SELS = " + sels +
+         ";\n  const ALL = " + (all ? "true" : "false") + R"JS(;
+  let root = null;
+  try { root = document.querySelector(ROOT); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!root) return { ok: false, error: 'missing' };
+  const sig = (el) => {
+    if (el.tagName !== 'CANVAS') return '';
+    const w = el.width | 0, h = el.height | 0;
+    if (w <= 0 || h <= 0) return '';
+    if (w * h > 4194304) return 'big:' + w + 'x' + h;
+    try {
+      const u = el.toDataURL('image/png');
+      return 'c:' + u.length + ':' + u.slice(-64);
+    } catch (e) {
+      return 't:' + w + 'x' + h;
+    }
+  };
+  const angle = (el) => {
+    let t = '';
+    try { t = getComputedStyle(el).transform || ''; } catch (e) { return 0; }
+    const m = /matrix\(([^)]+)\)/.exec(t);
+    if (!m) return 0;
+    const p = m[1].split(',').map(Number);
+    if (p.length < 2 || !isFinite(p[0]) || !isFinite(p[1])) return 0;
+    return Math.round(Math.atan2(p[1], p[0]) * 1800 / Math.PI) / 10;
+  };
+  const out = [];
+  for (let si = 0; si < SELS.length; si++) {
+    let list = null;
+    try { list = Array.prototype.slice.call(root.querySelectorAll(SELS[si])); }
+    catch (e) { return { ok: false, error: 'bad-selector', selectorIndex: si }; }
+    const count = list.length;
+    const take = ALL ? list : list.slice(0, 1);
+    for (let i = 0; i < take.length; i++) {
+      const el = take[i];
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      out.push({
+        selectorIndex: si, index: i, count,
+        x: r.left, y: r.top, w: r.width, h: r.height,
+        angleDeg: angle(el),
+        visible: cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0,
+        canvasHash: sig(el),
+        imgSrcLen: el.tagName === 'IMG' ? String(el.currentSrc || el.src || '').length : 0,
+      });
+    }
+  }
+  return { ok: true, dpr: devicePixelRatio, elements: out };
+})())JS";
+}
+
+// Parses an ElementReadScript reply. `dpr` (when non-null) receives the frame's
+// devicePixelRatio, used by the capture caps.
+std::optional<std::vector<CaptchaElementRef>> ParseElementReply(
+    const base::Value& value,
+    double* dpr) {
+  const base::DictValue* dict = value.GetIfDict();
+  if (!dict || !dict->FindBool("ok").value_or(false)) {
+    return std::nullopt;
+  }
+  if (dpr) {
+    *dpr = Or0(dict->FindDouble("dpr"));
+  }
+  const base::ListValue* list = dict->FindList("elements");
+  if (!list) {
+    return std::nullopt;
+  }
+  std::vector<CaptchaElementRef> refs;
+  for (const base::Value& item : *list) {
+    const base::DictValue* entry = item.GetIfDict();
+    if (!entry) {
+      return std::nullopt;
+    }
+    CaptchaElementRef ref;
+    ref.selector_index = entry->FindInt("selectorIndex").value_or(0);
+    ref.index = entry->FindInt("index").value_or(0);
+    ref.count = entry->FindInt("count").value_or(0);
+    ref.box.x = Rounded2(Or0(entry->FindDouble("x")));
+    ref.box.y = Rounded2(Or0(entry->FindDouble("y")));
+    ref.box.width = Rounded2(Or0(entry->FindDouble("w")));
+    ref.box.height = Rounded2(Or0(entry->FindDouble("h")));
+    ref.angle_deg = Rounded2(Or0(entry->FindDouble("angleDeg")));
+    ref.visible = entry->FindBool("visible").value_or(false);
+    if (const std::string* hash = entry->FindString("canvasHash")) {
+      ref.canvas_hash = *hash;
+    }
+    ref.img_src_len = entry->FindInt("imgSrcLen").value_or(0);
+    refs.push_back(std::move(ref));
+  }
+  return refs;
+}
+
+template <typename T>
+void PostElementResult(
+    base::OnceCallback<void(base::expected<T, CollectError>)> callback,
+    base::expected<T, CollectError> result) {
+  content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::OnceCallback<void(base::expected<T, CollectError>)> cb,
+             base::expected<T, CollectError> value) {
+            std::move(cb).Run(std::move(value));
+          },
+          std::move(callback), std::move(result)));
+}
+
+// One read-captcha-elements call: one script, one answer.
+class ReadElementsSession final : public FrameReadTask {
+ public:
+  ReadElementsSession(content::WebContents* contents,
+                      content::RenderFrameHost* frame,
+                      std::string root_selector,
+                      std::vector<std::string> selectors,
+                      bool all,
+                      ReadElementsCallback callback)
+      : FrameReadTask(contents, frame),
+        root_selector_(std::move(root_selector)),
+        selectors_(std::move(selectors)),
+        all_(all),
+        callback_(std::move(callback)) {}
+
+  ReadElementsSession(const ReadElementsSession&) = delete;
+  ReadElementsSession& operator=(const ReadElementsSession&) = delete;
+
+  void Start() {
+    ArmSessionTimeout();
+    RunScript(ElementReadScript(root_selector_, selectors_, all_),
+              base::BindOnce(&ReadElementsSession::OnRead,
+                             base_weak_factory_.GetWeakPtr()));
+  }
+
+ private:
+  void OnFrameGone() override {
+    Finish(base::unexpected(CollectError::kFrameGone));
+  }
+
+  void OnTimeout() override {
+    Finish(base::unexpected(CollectError::kCaptureFailed));
+  }
+
+  void OnRead(base::Value value) {
+    if (done_) {
+      return;
+    }
+    if (!frame()) {
+      OnFrameGone();
+      return;
+    }
+    std::optional<std::vector<CaptchaElementRef>> refs =
+        ParseElementReply(value, nullptr);
+    if (!refs) {
+      const base::DictValue* dict = value.GetIfDict();
+      const std::string* error = dict ? dict->FindString("error") : nullptr;
+      Finish(base::unexpected(
+          error && *error == "bad-selector" ? CollectError::kBadSelector
+                                            : CollectError::kCaptureFailed));
+      return;
+    }
+    Finish(std::move(*refs));
+  }
+
+  void Finish(
+      base::expected<std::vector<CaptchaElementRef>, CollectError> result) {
+    if (done_) {
+      return;
+    }
+    done_ = true;
+    StopSessionTimeout();
+    pending_ = std::move(result);
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&ReadElementsSession::Deliver,
+                                  base_weak_factory_.GetWeakPtr()));
+  }
+
+  void Deliver() {
+    std::unique_ptr<ReadElementsSession> self(this);
+    if (!pending_) {
+      return;
+    }
+    ReadElementsCallback callback = std::move(callback_);
+    std::move(callback).Run(std::move(*pending_));
+  }
+
+  std::string root_selector_;
+  std::vector<std::string> selectors_;
+  const bool all_;
+  ReadElementsCallback callback_;
+  std::optional<base::expected<std::vector<CaptchaElementRef>, CollectError>>
+      pending_;
+  bool done_ = false;
+
+  base::WeakPtrFactory<ReadElementsSession> base_weak_factory_{this};
+};
+
+// One capture-captcha-elements call: measure the matches once, then capture each
+// (rendered box or the element's own source bytes), enforcing the public caps.
+class CaptureElementsSession final : public FrameReadTask {
+ public:
+  CaptureElementsSession(content::WebContents* contents,
+                         content::RenderFrameHost* frame,
+                         std::string root_selector,
+                         std::vector<std::string> selectors,
+                         std::string mode,
+                         CaptureElementsCallback callback)
+      : FrameReadTask(contents, frame),
+        root_selector_(std::move(root_selector)),
+        selectors_(std::move(selectors)),
+        mode_(std::move(mode)),
+        callback_(std::move(callback)) {}
+
+  CaptureElementsSession(const CaptureElementsSession&) = delete;
+  CaptureElementsSession& operator=(const CaptureElementsSession&) = delete;
+
+  void Start() {
+    ArmSessionTimeout();
+    ResolveFrameMapping(base::BindOnce(&CaptureElementsSession::StartMeasure,
+                                       base_weak_factory_.GetWeakPtr()));
+  }
+
+ private:
+  void OnFrameGone() override {
+    Finish(base::unexpected(CollectError::kFrameGone));
+  }
+
+  void OnTimeout() override {
+    Finish(base::unexpected(CollectError::kCaptureFailed));
+  }
+
+  void StartMeasure() {
+    RunScript(ElementReadScript(root_selector_, selectors_, /*all=*/true),
+              base::BindOnce(&CaptureElementsSession::OnMeasured,
+                             base_weak_factory_.GetWeakPtr()));
+  }
+
+  void OnMeasured(base::Value value) {
+    if (done_) {
+      return;
+    }
+    if (!frame()) {
+      OnFrameGone();
+      return;
+    }
+    double dpr = 0.0;
+    std::optional<std::vector<CaptchaElementRef>> refs =
+        ParseElementReply(value, &dpr);
+    if (!refs) {
+      Finish(base::unexpected(CollectError::kBadSelector));
+      return;
+    }
+    if (refs->size() > static_cast<size_t>(kMaxCaptchaCaptureElements)) {
+      Finish(base::unexpected(CollectError::kTooManyElements));
+      return;
+    }
+    if (!std::isfinite(dpr) || dpr <= 0.0 || dpr > 2.0) {
+      Finish(base::unexpected(CollectError::kElementTooLarge));
+      return;
+    }
+    for (const CaptchaElementRef& ref : *refs) {
+      if (ref.box.width > kMaxCaptchaCapturePx ||
+          ref.box.height > kMaxCaptchaCapturePx) {
+        Finish(base::unexpected(CollectError::kElementTooLarge));
+        return;
+      }
+    }
+    refs_ = std::move(*refs);
+    Next();
+  }
+
+  void Next() {
+    if (done_) {
+      return;
+    }
+    if (index_ >= refs_.size()) {
+      Finish(std::move(images_));
+      return;
+    }
+    const CaptchaElementRef& ref = refs_[index_];
+    if (mode_ == "source") {
+      RunScript(SourceScript(root_selector_, selectors_[ref.selector_index]),
+                base::BindOnce(&CaptureElementsSession::OnSource,
+                               base_weak_factory_.GetWeakPtr()));
+      return;
+    }
+    ShootBox(ref.box,
+             base::BindOnce(&CaptureElementsSession::OnShot,
+                            base_weak_factory_.GetWeakPtr()));
+  }
+
+  void OnSource(base::Value value) {
+    if (done_) {
+      return;
+    }
+    if (!frame()) {
+      OnFrameGone();
+      return;
+    }
+    const base::DictValue* dict = value.GetIfDict();
+    if (!dict || !dict->FindBool("ok").value_or(false)) {
+      Advance();  // no source for this element: it is simply absent
+      return;
+    }
+    const std::string* b64 = dict->FindString("b64");
+    const std::string* source = dict->FindString("source");
+    if (!b64 || b64->empty() || !source) {
+      Advance();
+      return;
+    }
+    const std::string* mime = dict->FindString("mime");
+    if (!Record(*b64, mime ? *mime : std::string(), *source)) {
+      return;  // Finish() already ran
+    }
+    Advance();
+  }
+
+  void OnShot(std::optional<std::string> b64) {
+    if (done_) {
+      return;
+    }
+    if (!frame()) {
+      OnFrameGone();
+      return;
+    }
+    if (!b64) {
+      Advance();  // a hidden/occluded box: no picture for this element
+      return;
+    }
+    if (!Record(*b64, "image/png", "screenshot")) {
+      return;
+    }
+    Advance();
+  }
+
+  bool Record(const std::string& b64,
+              const std::string& mime,
+              const std::string& source) {
+    std::optional<std::string> bytes = DecodeBase64(b64);
+    if (!bytes || bytes->size() > kMaxCaptchaCaptureImageBytes) {
+      Finish(base::unexpected(CollectError::kElementTooLarge));
+      return false;
+    }
+    total_bytes_ += bytes->size();
+    if (total_bytes_ > kMaxCaptchaCaptureCallBytes) {
+      Finish(base::unexpected(CollectError::kElementTooLarge));
+      return false;
+    }
+    const CaptchaElementRef& ref = refs_[index_];
+    CaptchaElementImage image;
+    image.selector_index = ref.selector_index;
+    image.index = ref.index;
+    image.mime = mime.empty() ? "image/png" : mime;
+    image.source = source;
+    int width = 0;
+    int height = 0;
+    if (!ImageSizeOf(*bytes, &width, &height)) {
+      width = RoundedJsInt(ref.box.width);
+      height = RoundedJsInt(ref.box.height);
+    }
+    image.width = width;
+    image.height = height;
+    image.b64 = b64;
+    images_.push_back(std::move(image));
+    return true;
+  }
+
+  void Advance() {
+    ++index_;
+    Next();
+  }
+
+  void Finish(
+      base::expected<std::vector<CaptchaElementImage>, CollectError> result) {
+    if (done_) {
+      return;
+    }
+    done_ = true;
+    StopSessionTimeout();
+    pending_ = std::move(result);
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&CaptureElementsSession::Deliver,
+                                  base_weak_factory_.GetWeakPtr()));
+  }
+
+  void Deliver() {
+    std::unique_ptr<CaptureElementsSession> self(this);
+    if (!pending_) {
+      return;
+    }
+    CaptureElementsCallback callback = std::move(callback_);
+    std::move(callback).Run(std::move(*pending_));
+  }
+
+  std::string root_selector_;
+  std::vector<std::string> selectors_;
+  std::string mode_;
+  CaptureElementsCallback callback_;
+  std::vector<CaptchaElementRef> refs_;
+  std::vector<CaptchaElementImage> images_;
+  size_t index_ = 0;
+  size_t total_bytes_ = 0;
+  std::optional<base::expected<std::vector<CaptchaElementImage>, CollectError>>
+      pending_;
+  bool done_ = false;
+
+  base::WeakPtrFactory<CaptureElementsSession> base_weak_factory_{this};
+};
+
 void PostCollectFailure(CollectCallback callback, CollectError error) {
   content::GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE,
@@ -1795,6 +2223,62 @@ void RecheckChallenge(content::RenderFrameHost* frame,
   }
   auto* session = new RecheckSession(contents, frame, binding, collected,
                                      std::move(callback), diagnostic);
+  session->Start();
+}
+
+CaptchaElementRef::CaptchaElementRef() = default;
+CaptchaElementRef::CaptchaElementRef(const CaptchaElementRef&) = default;
+CaptchaElementRef& CaptchaElementRef::operator=(const CaptchaElementRef&) =
+    default;
+CaptchaElementRef::CaptchaElementRef(CaptchaElementRef&&) = default;
+CaptchaElementRef& CaptchaElementRef::operator=(CaptchaElementRef&&) = default;
+CaptchaElementRef::~CaptchaElementRef() = default;
+
+CaptchaElementImage::CaptchaElementImage() = default;
+CaptchaElementImage::CaptchaElementImage(const CaptchaElementImage&) = default;
+CaptchaElementImage& CaptchaElementImage::operator=(
+    const CaptchaElementImage&) = default;
+CaptchaElementImage::CaptchaElementImage(CaptchaElementImage&&) = default;
+CaptchaElementImage& CaptchaElementImage::operator=(CaptchaElementImage&&) =
+    default;
+CaptchaElementImage::~CaptchaElementImage() = default;
+
+void ReadCaptchaElements(content::RenderFrameHost* frame,
+                         const std::string& root_selector,
+                         const std::vector<std::string>& selectors,
+                         bool all,
+                         ReadElementsCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  content::WebContents* contents =
+      frame ? content::WebContents::FromRenderFrameHost(frame) : nullptr;
+  if (!frame || !contents || !frame->IsRenderFrameLive() ||
+      !frame->IsActive()) {
+    PostElementResult<std::vector<CaptchaElementRef>>(
+        std::move(callback), base::unexpected(CollectError::kFrameGone));
+    return;
+  }
+  auto* session = new ReadElementsSession(contents, frame, root_selector,
+                                          selectors, all, std::move(callback));
+  session->Start();
+}
+
+void CaptureCaptchaElements(content::RenderFrameHost* frame,
+                            const std::string& root_selector,
+                            const std::vector<std::string>& selectors,
+                            const std::string& mode,
+                            CaptureElementsCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  content::WebContents* contents =
+      frame ? content::WebContents::FromRenderFrameHost(frame) : nullptr;
+  if (!frame || !contents || !frame->IsRenderFrameLive() ||
+      !frame->IsActive()) {
+    PostElementResult<std::vector<CaptchaElementImage>>(
+        std::move(callback), base::unexpected(CollectError::kFrameGone));
+    return;
+  }
+  auto* session =
+      new CaptureElementsSession(contents, frame, root_selector, selectors,
+                                 mode, std::move(callback));
   session->Start();
 }
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <ranges>
 #include <utility>
 
@@ -1497,6 +1498,227 @@ void CaptchaRegistry::PollResetWait(std::shared_ptr<ResetWait> wait) {
   value.Set("waitedMs",
             static_cast<int>((now - wait->started).InMilliseconds()));
   std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
+}
+
+// --- Element reads and captures (ITEM 4 / ITEM 5) -------------------------------
+
+namespace {
+
+// How a collection error surfaces in the element tools (the existing slugs).
+const char* ElementErrorSlug(CollectError error) {
+  switch (error) {
+    case CollectError::kFrameGone:
+      return "frame-gone";
+    case CollectError::kBadSelector:
+      return "bad-selector";
+    case CollectError::kTooManyElements:
+      return "too-many-elements";
+    case CollectError::kElementTooLarge:
+      return "element-too-large";
+    case CollectError::kCaptureFailed:
+      return "capture-failed";
+  }
+  return "capture-failed";
+}
+
+// Parses {challengeId, selectors[1..8]} and validates every selector as data
+// (the same rules as the action selectors, <= 512 chars).
+bool ParseElementArgs(const base::DictValue& args,
+                      std::string* id,
+                      std::vector<std::string>* selectors,
+                      ToolResult* error) {
+  const std::string* found_id = args.FindString("challengeId");
+  const base::ListValue* list = args.FindList("selectors");
+  if (!found_id || found_id->empty() || !list || list->empty() ||
+      list->size() > 8) {
+    *error = ToolResult::Error(
+        "needs {challengeId, selectors[1..8]}");
+    return false;
+  }
+  std::vector<std::string> parsed;
+  for (const base::Value& item : *list) {
+    const std::string* selector = item.GetIfString();
+    if (!selector || !IsValidCaptchaActionSelector(*selector)) {
+      *error = ToolResult::Error(
+          "selectors must be 1..512 characters of selector data");
+      return false;
+    }
+    parsed.push_back(*selector);
+  }
+  *id = *found_id;
+  *selectors = std::move(parsed);
+  return true;
+}
+
+}  // namespace
+
+std::string CaptchaRegistry::ElementToolProblem(
+    Challenge* challenge,
+    content::RenderFrameHost** frame) {
+  if (!challenge->collected) {
+    return "capture-unavailable";
+  }
+  if (!RootSanityProblem(challenge->rule, *challenge->collected).empty()) {
+    return "root-sanity";
+  }
+  content::RenderFrameHost* found =
+      FindFrame(challenge->contents, challenge->frame_key);
+  if (!found || !found->IsRenderFrameLive() || !found->IsActive()) {
+    return "frame-gone";
+  }
+  *frame = found;
+  return std::string();
+}
+
+void CaptchaRegistry::ReadElements(const base::DictValue& args,
+                                   ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  std::string id;
+  std::vector<std::string> selectors;
+  ToolResult error;
+  if (!ParseElementArgs(args, &id, &selectors, &error)) {
+    std::move(callback).Run(std::move(error));
+    return;
+  }
+  const bool all = args.FindBool("all").value_or(false);
+  auto it = challenges_.find(id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(ToolResult::Error("challenge-not-found: " + id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + id));
+    return;
+  }
+  content::RenderFrameHost* frame = nullptr;
+  const std::string problem = ElementToolProblem(challenge, &frame);
+  if (!problem.empty()) {
+    std::move(callback).Run(ToolResult::Error(problem));
+    return;
+  }
+  // ITEM 4: at most ten reads per second per challenge.
+  if (!CaptchaRateAllow(&challenge->element_reads, base::TimeTicks::Now(),
+                        base::Seconds(1), 10)) {
+    std::move(callback).Run(ToolResult::Error("rate-limited"));
+    return;
+  }
+  const std::string challenge_id = challenge->id;
+  const std::string rule_hash = challenge->rule_hash;
+  ReadCaptchaElements(
+      frame, challenge->rule.detect.root, selectors, all,
+      base::BindOnce(
+          [](std::string challenge_id, std::string rule_hash,
+             ToolCallback callback,
+             base::expected<std::vector<CaptchaElementRef>, CollectError>
+                 result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(
+                  ToolResult::Error(ElementErrorSlug(result.error())));
+              return;
+            }
+            base::ListValue elements;
+            for (const CaptchaElementRef& ref : *result) {
+              elements.Append(
+                  base::DictValue()
+                      .Set("selectorIndex", ref.selector_index)
+                      .Set("index", ref.index)
+                      .Set("count", ref.count)
+                      .Set("rect",
+                           base::DictValue()
+                               .Set("x", ref.box.x)
+                               .Set("y", ref.box.y)
+                               .Set("w", ref.box.width)
+                               .Set("h", ref.box.height))
+                      .Set("angleDeg", ref.angle_deg)
+                      .Set("visible", ref.visible)
+                      .Set("canvasHash", ref.canvas_hash)
+                      .Set("imgSrcLen", ref.img_src_len));
+            }
+            base::DictValue value;
+            value.Set("challengeId", challenge_id);
+            value.Set("ruleHash", rule_hash);
+            value.Set("elements", std::move(elements));
+            std::move(callback).Run(
+                ToolResult::Json(base::Value(std::move(value))));
+          },
+          challenge_id, rule_hash, std::move(callback)));
+}
+
+void CaptchaRegistry::CaptureElements(const base::DictValue& args,
+                                      ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  std::string id;
+  std::vector<std::string> selectors;
+  ToolResult error;
+  if (!ParseElementArgs(args, &id, &selectors, &error)) {
+    std::move(callback).Run(std::move(error));
+    return;
+  }
+  std::string mode = "rendered";
+  if (const std::string* given = args.FindString("mode")) {
+    if (*given != "rendered" && *given != "source") {
+      std::move(callback).Run(
+          ToolResult::Error("mode is \"rendered\" or \"source\""));
+      return;
+    }
+    mode = *given;
+  }
+  auto it = challenges_.find(id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(ToolResult::Error("challenge-not-found: " + id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + id));
+    return;
+  }
+  content::RenderFrameHost* frame = nullptr;
+  const std::string problem = ElementToolProblem(challenge, &frame);
+  if (!problem.empty()) {
+    std::move(callback).Run(ToolResult::Error(problem));
+    return;
+  }
+  // ITEM 5: at most thirty captures per minute per challenge.
+  if (!CaptchaRateAllow(&challenge->element_captures, base::TimeTicks::Now(),
+                        base::Minutes(1), 30)) {
+    std::move(callback).Run(ToolResult::Error("rate-limited"));
+    return;
+  }
+  const std::string challenge_id = challenge->id;
+  const std::string rule_hash = challenge->rule_hash;
+  CaptureCaptchaElements(
+      frame, challenge->rule.detect.root, selectors, mode,
+      base::BindOnce(
+          [](std::string challenge_id, std::string rule_hash,
+             ToolCallback callback,
+             base::expected<std::vector<CaptchaElementImage>, CollectError>
+                 result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(
+                  ToolResult::Error(ElementErrorSlug(result.error())));
+              return;
+            }
+            base::ListValue images;
+            for (const CaptchaElementImage& image : *result) {
+              images.Append(base::DictValue()
+                                 .Set("index", image.index)
+                                 .Set("selectorIndex", image.selector_index)
+                                 .Set("mime", image.mime)
+                                 .Set("b64", image.b64)
+                                 .Set("width", image.width)
+                                 .Set("height", image.height)
+                                 .Set("source", image.source));
+            }
+            base::DictValue value;
+            value.Set("challengeId", challenge_id);
+            value.Set("ruleHash", rule_hash);
+            value.Set("images", std::move(images));
+            std::move(callback).Run(
+                ToolResult::Json(base::Value(std::move(value))));
+          },
+          challenge_id, rule_hash, std::move(callback)));
 }
 
 void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,

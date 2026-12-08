@@ -845,6 +845,23 @@ std::string CaptchaRuleHash(const CaptchaRule& rule) {
   return hex.substr(0, 16);
 }
 
+bool CaptchaRateAllow(std::deque<base::TimeTicks>* calls,
+                      base::TimeTicks now,
+                      base::TimeDelta window,
+                      size_t max) {
+  if (!calls || max == 0 || window <= base::TimeDelta()) {
+    return false;
+  }
+  while (!calls->empty() && now - calls->front() >= window) {
+    calls->pop_front();
+  }
+  if (calls->size() >= max) {
+    return false;
+  }
+  calls->push_back(now);
+  return true;
+}
+
 std::string CaptchaCheckSpecJson(
     const std::vector<const CaptchaRule*>& rules) {
   base::ListValue list;
