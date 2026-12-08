@@ -16,7 +16,10 @@
 // verified solve, the tab lock over session CDP (Input refused while
 // solving), the revision bump on a changed picture, a stale answer with the
 // old revision (no input), a second attempt refused captcha-in-progress,
-// cancel releasing the tab, and gone events (navigation, tab close).
+// cancel releasing the tab, and gone events (navigation, tab close). The
+// diagnostic section also pins the control-role rule: a pulsing handle/track
+// repaint stays fresh (byte comparison skipped for handle/track, null
+// encodedBytesEqual), while a changed puzzle picture still answers stale.
 import { cdp, check, cleanup, finish, gone, mcp, port, rpc, sleep } from './lib/smoke.mjs';
 
 const AGENT = 'smoke-captcha';
@@ -115,6 +118,12 @@ async function startServers() {
           const c = document.getElementById(id), x = c.getContext('2d');
           x.fillStyle = '#c30'; x.fillRect(0, 0, c.width, c.height);
         }
+      };
+      // The knob/rail pulse measured on Shopee: pixels change, geometry does
+      // not. A recheck must not treat this as a stale puzzle.
+      window.pulseControls = () => {
+        document.getElementById('handle').style.background = '#c63';
+        document.getElementById('track').style.background = '#9a9';
       };
       </script>`,
     '/late': () => page({ delay: 1200 }),
@@ -230,12 +239,30 @@ if (check('diagnostic fixture captured', !!diagnosticReady.event)) {
     const eventsBefore = out(await call('wait-captcha-events', { cursor: 0, waitMs: 0 }));
     const rulesBefore = out(await call('get-captcha-rules', {}));
     const stable = out(await call('diagnose-captcha-recheck', { challengeId }));
-    const roles = ['background', 'piece', 'handle', 'track'];
-    check('diagnostic stable: all roles compared without input',
-      stable.fresh === true && stable.acted === false && roles.every(role =>
+    check('diagnostic stable: puzzle roles compared, controls geometry-only',
+      stable.fresh === true && stable.acted === false &&
+      ['background', 'piece'].every(role =>
         stable.roles?.[role]?.encodedBytesEqual === true &&
+        stable.roles[role].control === false &&
+        stable.roles[role].decodedPixelsEqual === null &&
+        stable.roles[role].failureStage === '') &&
+      ['handle', 'track'].every(role =>
+        stable.roles?.[role]?.encodedBytesEqual === null &&
+        stable.roles[role].control === true &&
         stable.roles[role].decodedPixelsEqual === null &&
         stable.roles[role].failureStage === ''));
+    // The measured Shopee behaviour: the knob and rail repaint while the
+    // puzzle stays byte-stable. That must not read as a stale plan.
+    await evaluate('window.pulseControls()');
+    const pulsed = out(await call('diagnose-captcha-recheck', { challengeId }));
+    check('diagnostic: a pulsing handle/track repaint stays fresh',
+      pulsed.fresh === true && pulsed.reason === '' &&
+      ['background', 'piece'].every(role =>
+        pulsed.roles?.[role]?.encodedBytesEqual === true) &&
+      ['handle', 'track'].every(role =>
+        pulsed.roles?.[role]?.encodedBytesEqual === null &&
+        pulsed.roles[role].control === true &&
+        pulsed.roles[role].failureStage === ''));
     await evaluate('window.changePictures()');
     const changed = out(await call('diagnose-captcha-recheck', { challengeId }));
     check('diagnostic continues after first changed role',
@@ -243,7 +270,9 @@ if (check('diagnostic fixture captured', !!diagnosticReady.event)) {
       ['background', 'piece'].every(role =>
         changed.roles?.[role]?.encodedBytesEqual === false &&
         changed.roles[role].failureStage === 'encoded-bytes-changed') &&
-      ['handle', 'track'].every(role => changed.roles?.[role]?.encodedBytesEqual === true));
+      ['handle', 'track'].every(role =>
+        changed.roles?.[role]?.encodedBytesEqual === null &&
+        changed.roles[role].control === true));
     check('diagnostic metadata excludes pictures and page identifiers',
       !/"(?:b64|mime|url|frameUrl|hash|digest|selector)"/i.test(JSON.stringify(changed)) &&
       changed.captureAgeMs >= 0 && changed.finishedAtMs >= changed.startedAtMs);

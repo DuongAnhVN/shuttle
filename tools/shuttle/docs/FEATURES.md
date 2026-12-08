@@ -176,6 +176,13 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
 - **Fail closed:** an invalid snapshot never replaces the applied one; a solve sends no input unless the revision and
   the fresh digest match; the mouse button is released on every exit path (finish, cancel, deadline, frame or tab
   death); the tab lock is dropped with the tab.
+- **Freshness (`RecheckChallenge`):** before any input the stored capture is re-read without scrolling or DevTools -
+  selector, presence, visibility and geometry (1 CSS px tolerance) for every captured role, plus encoded-byte equality
+  for the puzzle roles (background, piece). The handle (knob) and track (rail) are control affordances, not puzzle
+  content: they animate on their own (a pulsing repaint about every 1.3 s on Shopee, measured live), so their bytes are
+  never compared in production or diagnostic mode - a pulsing control can no longer answer `stale`/`image-changed`
+  before a solve. The diagnostic tool reports them with `control:true` and `encodedBytesEqual:null` rather than
+  claiming an equality it did not check.
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

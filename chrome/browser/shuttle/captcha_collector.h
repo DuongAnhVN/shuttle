@@ -124,11 +124,14 @@ struct RecheckResult {
 };
 
 // Is the challenge still what the page shows? Cheap re-read: no scroll, the
-// geometry compared with a 1 CSS px tolerance, each captured role's picture
-// re-read and hashed like the collector does: a role stored as
+// geometry compared with a 1 CSS px tolerance, each captured PUZZLE role's
+// picture re-read and hashed like the collector does: a role stored as
 // "screenshot" is re-shot through CopyFromSurface, every other source is
 // re-read in-page only (the two capture paths are never compared against
-// each other). On any difference the first failing reason wins, in the fixed
+// each other). The control affordances (handle, track) animate on their own,
+// so they are checked by selector/presence/visibility/geometry only - their
+// encoded bytes are never compared, in production or diagnostic mode.
+// On any difference the first failing reason wins, in the fixed
 // order bad-selector -> missing -> hidden -> moved -> image-changed; a dead
 // frame reports "frame-gone". A session that stops replying hits an overall
 // 10 s deadline and answers "image-changed" while the frame is alive
@@ -137,7 +140,9 @@ struct RecheckResult {
 // runner (never inline, so a frame-death teardown cannot be re-entered).
 // `diagnostic` retains metadata for every captured role instead of stopping
 // at the first mismatch. It uses the same reads/deadline, without collection,
-// input or scrolling. Decoded-pixel comparison is deliberately unavailable.
+// input or scrolling. Encoded-byte equality is null for the control roles
+// (they were not compared); decoded-pixel comparison is deliberately
+// unavailable.
 void RecheckChallenge(content::RenderFrameHost* frame,
                       const CaptchaBindingSpec& binding,
                       const CollectedChallenge& collected,

@@ -276,8 +276,10 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   likewise a tool error. Only this tool returns images; the internal state
   digest never leaves the browser.
 - **`solve-captcha-challenge {challengeId, stateRevision, solution:{slideXProportion}, verifyTimeoutMs? (default
-  6000), deadlineMs? (default 15000)}`**: rechecks freshness (a changed picture answers `stale` with **no input
-  sent**), computes the contract's travel maths (`ratio`: `p·bgW·(trackW−handleW)/(bgW−pieceW)`, clamped; `direct`:
+  6000), deadlineMs? (default 15000)}`**: rechecks freshness (a changed puzzle picture answers `stale` with **no
+  input sent**; the handle/track control affordances animate on their own and are checked by
+  selector/presence/visibility/geometry only, never by encoded bytes), computes the contract's travel maths
+  (`ratio`: `p·bgW·(trackW−handleW)/(bgW−pieceW)`, clamped; `direct`:
   `p·bgW`), drags handle-centre → centre+travel with 14 eased moves and a 120 ms hold, then polls the rule's
   failure/success markers. Returns the `Outcome` (`verified|rejected|stale|expired|unconfirmed|unsupported|error`,
   `acted`, `verified`, `reason`, `timings`, `detail`). The mouse button is always released (finish, cancel, deadline,
@@ -289,12 +291,16 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   status/revision or emit events. The request-time detector hook is skipped. Production recheck stays fail-fast;
   diagnostic mode continues across background, piece, handle and track, returning `roles` keyed by those names:
   `source` (fixed source enum or `none`), `failureStage` (empty on success), `encodedBytesEqual` (bool or null),
-  `decodedPixelsEqual` (always null), and `geometryDelta` ({x,y,width,height} in CSS px or null).
+  `control` (bool; true for handle/track), `decodedPixelsEqual` (always null), and `geometryDelta` ({x,y,width,height}
+  in CSS px or null).
   Fixed stages: `not-captured`, `stored-image-unreadable`, `bad-selector`, `missing`, `hidden`, `moved`,
   `layout-unavailable`, `source-read-failed`, `source-empty`, `source-decode-failed`, `screenshot-read-failed`,
   `encoded-bytes-changed`, `timeout`, `frame-gone`. A role retains its first failing stage even if byte comparison
-  also fails; the top-level reason follows the production category precedence. Equality is over encoded bytes
-  using the existing internal SHA comparison, not visual equivalence. No images, base64, hashes, selectors, URLs,
+  also fails; the top-level reason follows the production category precedence. `handle` and `track` are control
+  affordances: the knob and rail animate (a pulsing repaint about every 1.3 s on Shopee) and are not puzzle content,
+  so they are validated by selector, presence, visibility and geometry only - `encodedBytesEqual` is null for them in
+  both production and diagnostic mode instead of a claimed equality. For background/piece, equality is over encoded
+  bytes using the existing internal SHA comparison, not visual equivalence. No images, base64, hashes, selectors, URLs,
   page errors or credentials are returned. `decodedPixelsComparison:"not-comparable"` explicitly means no decoded
   comparison was attempted: the bounded probe reuses the encoded recheck rather than adding general image decoding.
   Also returns snapshot `stateRevision`, `capturedAtMs`, request `startedAtMs`/`finishedAtMs`, completion-time
@@ -302,8 +308,9 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   recheck deadline and document/tab lifetime guards. Refuses busy/capturing, absent capture, or invalid target/frame.
   Concurrent detector activity may independently replace/retire the snapshot; the diagnostic compares its copied
   capture, not a newly collected one. Run the scoped diagnostic section in `smoke-captcha-detect.mjs` on a fresh
-  headless smoke profile: stable canvas/screenshot roles, two changed canvas roles, no input and unchanged capture,
-  rule status and event ring. Native build/runtime validation is still required on a supported host.
+  headless smoke profile: stable canvas/screenshot roles, a pulsing control role that leaves freshness untouched,
+  two changed canvas roles, no input and unchanged capture, rule status and event ring. Native build/runtime
+  validation is still required on a supported host.
 - **Tab lock**: while a challenge is `solving`/`executing`/`verifying`, the mutating page tools (click, dblclick,
   hover, fill, type, press, select, check, uncheck, scroll, open, back, forward, reload, eval, state-load, and `find`
   when its action is click/fill/check/hover) and session CDP

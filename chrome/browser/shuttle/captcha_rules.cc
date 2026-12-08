@@ -470,6 +470,10 @@ bool CaptchaUrlMatchHits(const CaptchaUrlMatch& match,
   return false;
 }
 
+bool IsCaptchaControlRole(std::string_view role) {
+  return role == "handle" || role == "track";
+}
+
 bool CaptchaRuleAppliesToFrame(const CaptchaRule& rule,
                                bool is_main_frame,
                                std::string_view frame_host,

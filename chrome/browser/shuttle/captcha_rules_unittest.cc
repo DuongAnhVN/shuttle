@@ -298,5 +298,22 @@ TEST(CaptchaRulesPlanTest, ContractMaths) {
           .has_value());
 }
 
+// --- IsCaptchaControlRole ------------------------------------------------------------
+
+TEST(CaptchaRulesRoleTest, ControlRolesAreHandleAndTrack) {
+  // The knob and the rail animate on their own (a pulsing repaint about every
+  // 1.3 s on Shopee), so recheck treats them as geometry-only. Everything
+  // else is puzzle content and keeps exact byte equality.
+  EXPECT_TRUE(IsCaptchaControlRole("handle"));
+  EXPECT_TRUE(IsCaptchaControlRole("track"));
+  EXPECT_FALSE(IsCaptchaControlRole("background"));
+  EXPECT_FALSE(IsCaptchaControlRole("piece"));
+  EXPECT_FALSE(IsCaptchaControlRole("instruction"));
+  EXPECT_FALSE(IsCaptchaControlRole("root"));
+  EXPECT_FALSE(IsCaptchaControlRole(""));
+  EXPECT_FALSE(IsCaptchaControlRole("Handle"));
+  EXPECT_FALSE(IsCaptchaControlRole("handle "));
+}
+
 }  // namespace
 }  // namespace shuttle

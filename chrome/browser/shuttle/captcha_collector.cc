@@ -72,6 +72,7 @@
 //   only applies when it truly is), "frame-gone" when the frame died.
 
 #include "chrome/browser/shuttle/captcha_collector.h"
+#include "chrome/browser/shuttle/captcha_rules.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1050,7 +1051,9 @@ class CollectSession final : public FrameReadTask {
 // bad-selector -> missing -> hidden -> moved -> image-changed (a dead frame
 // answers frame-gone). A role captured as "screenshot" is re-shot; every
 // other source is re-read in-page only, so a canvas PNG and an earlier
-// screenshot are never compared. Mirrors Manager collector.js recheck().
+// screenshot are never compared. Control roles (handle, track: see
+// IsCaptchaControlRole) are geometry-only - their encoded bytes are never
+// compared in either mode. Mirrors Manager collector.js recheck().
 class RecheckSession final : public FrameReadTask {
  public:
   RecheckSession(content::WebContents* contents,
@@ -1086,6 +1089,9 @@ class RecheckSession final : public FrameReadTask {
                     ? source
                     : "none");
         row.Set("failureStage", "not-captured");
+        // null unless a byte comparison actually ran: control roles
+        // (handle/track) are never compared, so their equality stays null.
+        row.Set("control", IsCaptchaControlRole(name));
         row.Set("encodedBytesEqual", base::Value());
         row.Set("decodedPixelsEqual", base::Value());
         row.Set("geometryDelta", base::Value());
@@ -1107,6 +1113,9 @@ class RecheckSession final : public FrameReadTask {
       return;
     }
     for (const auto& [name, image] : collected_.images) {
+      if (IsCaptchaControlRole(name)) {
+        continue;  // geometry-only role: nothing to hash or compare
+      }
       std::optional<std::string> bytes = DecodeBase64(image.b64);
       if (!bytes) {
         if (diagnostic_) {
@@ -1266,10 +1275,14 @@ class RecheckSession final : public FrameReadTask {
         }
       }
       for (const auto& [name, image] : collected_.images) {
-        image_queue_.push_back(name);
+        // Control roles animate: they are checked by geometry only, so they
+        // never enter the byte-comparison queue (no encodedBytesEqual value).
+        if (!IsCaptchaControlRole(name)) {
+          image_queue_.push_back(name);
+        }
       }
       for (const auto& [name, selector] : roles_) {
-        if (!collected_.images.contains(name)) {
+        if (!collected_.images.contains(name) || IsCaptchaControlRole(name)) {
           if (auto* row = diagnostics_.FindDict(name)) {
             if (*row->FindString("failureStage") == "pending") {
               row->Set("failureStage", "");
@@ -1326,7 +1339,11 @@ class RecheckSession final : public FrameReadTask {
       }
     }
     for (const auto& [name, image] : collected_.images) {
-      image_queue_.push_back(name);
+      // Geometry-only roles: a pulsing handle/track repaint must never make
+      // the plan look stale before any input is sent (IsCaptchaControlRole).
+      if (!IsCaptchaControlRole(name)) {
+        image_queue_.push_back(name);
+      }
     }
     NextImage();
   }
@@ -1339,10 +1356,11 @@ class RecheckSession final : public FrameReadTask {
       return;
     }
     if (image_queue_.empty()) {
-      // Every captured role re-read to the same picture hash. (Manager also
-      // rebuilds the digest as a last check; with `src` pinned to null here
-      // - see ComputeDigest - a role-by-role hash match makes the rebuilt
-      // digest necessarily equal, so the extra pass is dropped.)
+      // Every captured PUZZLE role re-read to the same picture hash. Control
+      // roles (handle/track) never enter the queue, so this is not a
+      // whole-capture hash match; Manager's rebuilt-digest last check stays
+      // dropped (with `src` pinned to null here - see ComputeDigest - it
+      // would add nothing for the roles that are compared).
       Finish(diagnostic_ ? first_reason_ : "");
       return;
     }

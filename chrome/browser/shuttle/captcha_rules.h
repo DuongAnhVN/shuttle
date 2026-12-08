@@ -33,6 +33,14 @@ inline constexpr size_t kMaxCaptchaPathPrefixes = 8;
 inline constexpr size_t kMaxCaptchaSelectors = 8;
 inline constexpr size_t kMaxCaptchaTextLen = 200;
 
+// Is this binding role a control affordance rather than puzzle content? The
+// puzzle-slide contract's `handle` (the knob) and `track` (the rail it slides
+// on) animate on their own: measured live on Shopee, both repaint about every
+// 1.3 s while the background and piece stay byte-stable. A freshness recheck
+// therefore still validates their selector, presence, visibility and geometry
+// (a > 1 CSS px move is stale), but never compares their encoded bytes.
+bool IsCaptchaControlRole(std::string_view role);
+
 // One page/frame URL selector: hosts (exact or "*." suffix) and optional
 // path prefixes. At least one host (contract: hosts is 1..8).
 struct CaptchaUrlMatch {
