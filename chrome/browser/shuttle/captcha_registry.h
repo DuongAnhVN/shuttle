@@ -254,6 +254,7 @@ class CaptchaRegistry {
   void OnCrawlRechecked(base::WeakPtr<Challenge> challenge,
                         uint64_t attempt,
                         const CaptchaCrawlMath& plan,
+                        double stop_proportion,
                         RecheckResult rechecked);
   void OnCrawlStarted(base::WeakPtr<Challenge> challenge,
                       uint64_t attempt,
