@@ -516,7 +516,7 @@ void ShuttleService::HandleMcpRequest(const std::string& host,
   const base::DictValue* arguments =
       params ? params->FindDict("arguments") : nullptr;
   base::DictValue empty_arguments;
-  ToolContext context{this, host};
+  ToolContext context{this, host, admin};
   // CAPTCHA native detection: keep the detectors of this Profile's leased
   // tabs attached while rules are set (no-op otherwise). The Manager speaks
   // MCP for everything around a challenge, so every request is the hook.

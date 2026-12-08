@@ -1831,6 +1831,32 @@ constexpr Tool kTools[] = {
      captcha_tools::kCaptureCaptchaElementsArgs,
      &captcha_tools::CaptureCaptchaElementsTool,
      /*captcha_privileged=*/true},
+    {"run-captcha-gesture",
+     "Play one trusted-input program {challengeId, anchor, steps[1..300], "
+     "verify?}. Points are relative to the anchor's rect centre and must fall "
+     "inside the challenge root + 16 px (outside-root, never clamped); the "
+     "whole gesture runs through the trusted input path. Steps: press/move/"
+     "release/click{x,y}, wait{ms 0..15000}, read{selectors[1..8]} and park. "
+     "A read returns the read-captcha-elements numeric shape in the reply, or "
+     "in {parked:true, lastIndex, reads} when the program parks (button kept "
+     "down, tab locked; continue-captcha-gesture finishes it within 30 s). "
+     "Otherwise the program ends with release and answers the Outcome "
+     "(transition-based verify; baseline before the first press). Caps: <=300 "
+     "steps, one active gesture browser-wide, <=3 admitted attempts per "
+     "challenge per 10 min (attempt-cap).",
+     captcha_tools::kRunCaptchaGestureArgs,
+     &captcha_tools::RunCaptchaGestureTool,
+     /*captcha_privileged=*/true},
+    {"continue-captcha-gesture",
+     "Finish a parked gesture program {challengeId, steps, verify?}: plays the "
+     "remaining move/wait/read steps (no press/click/park), ends with release, "
+     "takes a FRESH verify baseline immediately before the resume, then runs "
+     "the verdict wait and answers the Outcome. The parked press must be "
+     "continued within 30 s (gesture-timeout releases it). no-session without "
+     "a parked program of that challenge.",
+     captcha_tools::kContinueCaptchaGestureArgs,
+     &captcha_tools::ContinueCaptchaGestureTool,
+     /*captcha_privileged=*/true},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "

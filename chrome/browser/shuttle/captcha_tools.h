@@ -90,6 +90,22 @@ inline constexpr char kCaptureCaptchaElementsArgs[] = R"json({"type":"object","p
   "mode":{"type":"string","enum":["rendered","source"],"description":"rendered (default): CopyFromSurface of each element's box; source: the element's canvas/img bytes. Caps: <=8 elements, <=1024x1024 CSS px at DPR<=2, <=2 MB per PNG, <=8 MB per call, <=30 calls/minute."}},
   "required":["challengeId","selectors"],"additionalProperties":false})json";
 
+// run-captcha-gesture / continue-captcha-gesture (ITEM 6): one trusted-input
+// program, played by the executor; coordinates are relative to the anchor's
+// rect centre and must fall inside the challenge root + 16 px.
+inline constexpr char kRunCaptchaGestureArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge the program acts on (root sanity and liveness are re-checked)."},
+  "anchor":{"type":"string","minLength":1,"maxLength":512,"description":"CSS selector of the anchor element inside the challenge root; step coordinates are relative to its rect centre."},
+  "steps":{"type":"array","minItems":1,"maxItems":300,"description":"The program (<=300 steps counting reads): {type:'press'|'move'|'release'|'click', x, y} (CSS px from the anchor centre, <x,y in -16384..16384>), {type:'wait', ms: 0..15000}, {type:'read', selectors: [1..8]}, {type:'park'}. Every point must fall inside the challenge root expanded by 16 px (outside-root, never clamped). A park must be last; otherwise the program must end with a release."},
+  "verify":{"type":"object","description":"Optional verdict markers, exactly the rule's shape: {success:{text?,selector?,url?}, failure:{text?,selector?,url?}} (selector -> appear, text -> textAppears, url -> urlContains). Absent: the challenge rule's own success/failure. The baseline is read immediately before the first press; a condition already true there is inert.","additionalProperties":false}},
+  "required":["challengeId","anchor","steps"],"additionalProperties":false})json";
+
+inline constexpr char kContinueCaptchaGestureArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge whose parked program is continued."},
+  "steps":{"type":"array","minItems":1,"maxItems":300,"description":"The remaining steps (move/wait/read/release only; no press/click/park), ending with release. <=300 steps counting reads; waits <=15 s of active time."},
+  "verify":{"type":"object","description":"Optional verdict markers, same shape as run-captcha-gesture. The baseline is taken immediately before the resume.","additionalProperties":false}},
+  "required":["challengeId","steps"],"additionalProperties":false})json";
+
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
                          const base::DictValue& args,
@@ -125,6 +141,12 @@ void ReadCaptchaElementsTool(const ToolContext& context,
                              const base::DictValue& args,
                              ToolCallback callback);
 void CaptureCaptchaElementsTool(const ToolContext& context,
+                                const base::DictValue& args,
+                                ToolCallback callback);
+void RunCaptchaGestureTool(const ToolContext& context,
+                           const base::DictValue& args,
+                           ToolCallback callback);
+void ContinueCaptchaGestureTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,

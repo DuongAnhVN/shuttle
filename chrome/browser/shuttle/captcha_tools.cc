@@ -205,6 +205,22 @@ void CaptureCaptchaElementsTool(const ToolContext& context,
   CaptchaRegistry::Get().CaptureElements(args, std::move(callback));
 }
 
+void RunCaptchaGestureTool(const ToolContext& context,
+                           const base::DictValue& args,
+                           ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().RunGesture(
+      args, context.admin ? "admin" : "scoped", std::move(callback));
+}
+
+void ContinueCaptchaGestureTool(const ToolContext& context,
+                                const base::DictValue& args,
+                                ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().ContinueGesture(
+      args, context.admin ? "admin" : "scoped", std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {

@@ -87,6 +87,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "chrome/browser/shuttle/captcha_collector.h"
 #include "chrome/browser/shuttle/captcha_rules.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/host_zoom_map.h"
@@ -127,6 +128,10 @@ constexpr int kMaxCrawlDelayMs = 500;
 // Click mode (reset-captcha-challenge): a real click holds the button for a
 // few dozen milliseconds; the release never moves.
 constexpr base::TimeDelta kClickHoldMs = base::Milliseconds(60);
+
+// Program mode (run/continue-captcha-gesture): the verdict window after the
+// release (the tool has no verifyTimeoutMs) and the click hold.
+constexpr base::TimeDelta kProgramVerifyMs = base::Milliseconds(6000);
 
 // The same isolated world the collector reads the page from:
 // content::ISOLATED_WORLD_ID_CONTENT_END (= 1), justified in detail in
@@ -422,6 +427,28 @@ std::string BuildClickTargetScript(std::string_view selector) {
 })())JS";
 }
 
+// The program's anchor and root rects (run/continue-captcha-gesture, ITEM 6):
+// the anchor is resolved INSIDE the root, and both rects are read once before
+// any input so every point can be validated browser-side.
+std::string BuildProgramFrameScript(std::string_view root_selector,
+                                    std::string_view anchor_selector) {
+  return "(() => { /*captcha-program-frame*/\n  const ROOT = " +
+         JsonQuote(root_selector) + ";\n  const ANCHOR = " +
+         JsonQuote(anchor_selector) + R"JS(;
+  let root = null;
+  try { root = document.querySelector(ROOT); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!root) return { ok: false, error: 'missing-root' };
+  let anchor = null;
+  try { anchor = root.querySelector(ANCHOR); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!anchor) return { ok: false, error: 'missing-anchor' };
+  const rr = root.getBoundingClientRect();
+  const ar = anchor.getBoundingClientRect();
+  return { ok: true,
+           root: { x: rr.left, y: rr.top, w: rr.width, h: rr.height },
+           anchor: { x: ar.left + ar.width / 2, y: ar.top + ar.height / 2 } };
+})())JS";
+}
+
 }  // namespace
 
 CaptchaVerifySpec::CaptchaVerifySpec() = default;
@@ -430,6 +457,16 @@ CaptchaVerifySpec& CaptchaVerifySpec::operator=(const CaptchaVerifySpec&) = defa
 CaptchaVerifySpec::CaptchaVerifySpec(CaptchaVerifySpec&&) = default;
 CaptchaVerifySpec& CaptchaVerifySpec::operator=(CaptchaVerifySpec&&) = default;
 CaptchaVerifySpec::~CaptchaVerifySpec() = default;
+
+CaptchaGestureProgram::CaptchaGestureProgram() = default;
+CaptchaGestureProgram::CaptchaGestureProgram(const CaptchaGestureProgram&) =
+    default;
+CaptchaGestureProgram& CaptchaGestureProgram::operator=(
+    const CaptchaGestureProgram&) = default;
+CaptchaGestureProgram::CaptchaGestureProgram(CaptchaGestureProgram&&) = default;
+CaptchaGestureProgram& CaptchaGestureProgram::operator=(
+    CaptchaGestureProgram&&) = default;
+CaptchaGestureProgram::~CaptchaGestureProgram() = default;
 
 CaptchaExecResult::CaptchaExecResult() = default;
 CaptchaExecResult::CaptchaExecResult(const CaptchaExecResult&) = default;
@@ -1109,6 +1146,313 @@ void CaptchaExecutor::OnClickTarget(base::Value value) {
   timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
 }
 
+void CaptchaExecutor::RunProgram(
+    const CaptchaGestureProgram& program,
+    const CaptchaVerifySpec& verify,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (started_) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = "this executor has already run";
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+    return;
+  }
+  started_ = true;
+  mode_ = Mode::kProgram;
+  callback_ = std::move(callback);
+  program_ = program;
+  verify_ = verify;
+  verify_timeout_ = kProgramVerifyMs;
+  program_parked_ = false;
+  program_resume_ = false;
+  program_reads_.clear();
+  t0_ = base::TimeTicks::Now();
+  const base::TimeTicks cap = t0_ + kMaxRunTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - t0_, this,
+                  &CaptchaExecutor::OnWatchdog);
+  if (cancel_before_run_) {
+    Finish("error", "cancelled",
+           base::StrCat(
+               {"cancelled before RunProgram(): ", pre_cancel_reason_}));
+    return;
+  }
+  if (!frame_ || !web_contents() || !frame_->IsRenderFrameLive()) {
+    Finish("error", "execute-failed", "no live frame for this executor");
+    return;
+  }
+  if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
+    Finish("stale", "deadline-exceeded",
+           "the deadline had passed before RunProgram()");
+    return;
+  }
+  ReadProgramFrame();
+}
+
+void CaptchaExecutor::ContinueProgram(
+    const CaptchaGestureProgram& program,
+    const CaptchaVerifySpec& verify,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto fail = [&callback](std::string detail) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = std::move(detail);
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+  };
+  if (!started_ || finished_ || mode_ != Mode::kProgram || !program_parked_ ||
+      callback_) {
+    fail("no parked program to continue");
+    return;
+  }
+  program_parked_ = false;
+  callback_ = std::move(callback);
+  program_ = program;
+  verify_ = verify;
+  verify_timeout_ = kProgramVerifyMs;
+  program_resume_ = true;
+  // ITEM 6: a resumed run takes a fresh baseline immediately before the resume.
+  verify_baseline_taken_ = false;
+  verify_baseline_failed_ = false;
+  verify_baseline_success_.clear();
+  verify_baseline_failure_.clear();
+  verify_inert_ = 0;
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const base::TimeTicks cap = now + kMaxRunTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - now, this,
+                  &CaptchaExecutor::OnWatchdog);
+  ReadProgramFrame();
+}
+
+void CaptchaExecutor::ReadProgramFrame() {
+  if (!frame_) {
+    Finish("error", "execute-failed", "the frame died before the program");
+    return;
+  }
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(BuildProgramFrameScript(program_.root_selector,
+                                                program_.anchor_selector)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnProgramFrame,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnProgramFrame(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const base::DictValue* root = dict ? dict->FindDict("root") : nullptr;
+  const base::DictValue* anchor = dict ? dict->FindDict("anchor") : nullptr;
+  double root_x = 0;
+  double root_y = 0;
+  double root_w = 0;
+  double root_h = 0;
+  double anchor_x = 0;
+  double anchor_y = 0;
+  const auto number = [](const base::DictValue* source, std::string_view key,
+                         double* out) {
+    if (!source) {
+      return false;
+    }
+    if (const std::optional<double> found = source->FindDouble(key)) {
+      *out = *found;
+      return true;
+    }
+    if (const std::optional<int> found = source->FindInt(key)) {
+      *out = static_cast<double>(*found);
+      return true;
+    }
+    return false;
+  };
+  if (!ok || !root || !anchor || !number(root, "x", &root_x) ||
+      !number(root, "y", &root_y) || !number(root, "w", &root_w) ||
+      !number(root, "h", &root_h) || !number(anchor, "x", &anchor_x) ||
+      !number(anchor, "y", &anchor_y)) {
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", why && !why->empty() ? *why : std::string("missing-anchor"),
+           "the program anchor could not be resolved in the frame");
+    return;
+  }
+  // Every point is validated BEFORE any input: a point outside the challenge
+  // root (16 px margin) refuses the whole program, never clamps it.
+  actions_.clear();
+  action_index_ = 0;
+  bool have_point = false;
+  for (size_t i = 0; i < program_.steps.size(); ++i) {
+    const CaptchaProgramStep& step = program_.steps[i];
+    const GestureAction::Kind kind =
+        step.kind == CaptchaProgramStepKind::kPress      ? GestureAction::Kind::kDown
+        : step.kind == CaptchaProgramStepKind::kMove     ? GestureAction::Kind::kMove
+        : step.kind == CaptchaProgramStepKind::kRelease  ? GestureAction::Kind::kUp
+        : step.kind == CaptchaProgramStepKind::kWait     ? GestureAction::Kind::kWait
+        : step.kind == CaptchaProgramStepKind::kRead     ? GestureAction::Kind::kRead
+        : step.kind == CaptchaProgramStepKind::kPark     ? GestureAction::Kind::kPark
+                                                         : GestureAction::Kind::kDown;
+    const bool has_point = step.kind == CaptchaProgramStepKind::kPress ||
+                           step.kind == CaptchaProgramStepKind::kMove ||
+                           step.kind == CaptchaProgramStepKind::kRelease ||
+                           step.kind == CaptchaProgramStepKind::kClick;
+    double point_x = anchor_x;
+    double point_y = anchor_y;
+    if (has_point) {
+      point_x = anchor_x + step.x;
+      point_y = anchor_y + step.y;
+      if (!CaptchaProgramPointInsideRoot(point_x, point_y, root_x, root_y,
+                                         root_w, root_h)) {
+        Finish("error", "outside-root",
+               base::StrCat({"step ", base::NumberToString(i),
+                             " is outside the challenge root"}));
+        return;
+      }
+      if (!have_point) {
+        have_point = true;
+        program_box_min_x_ = point_x;
+        program_box_min_y_ = point_y;
+        program_box_max_x_ = point_x;
+        program_box_max_y_ = point_y;
+      } else {
+        program_box_min_x_ = std::min(program_box_min_x_, point_x);
+        program_box_min_y_ = std::min(program_box_min_y_, point_y);
+        program_box_max_x_ = std::max(program_box_max_x_, point_x);
+        program_box_max_y_ = std::max(program_box_max_y_, point_y);
+      }
+    }
+    if (step.kind == CaptchaProgramStepKind::kClick) {
+      for (int click = 0; click < step.click_count; ++click) {
+        actions_.push_back({GestureAction::Kind::kDown, point_x, point_y,
+                            base::TimeDelta(), i});
+        actions_.push_back(
+            {GestureAction::Kind::kUp, point_x, point_y, kClickHoldMs, i});
+      }
+      continue;
+    }
+    if (step.kind == CaptchaProgramStepKind::kWait) {
+      actions_.push_back({GestureAction::Kind::kWait, 0, 0,
+                          base::Milliseconds(step.ms), i});
+      continue;
+    }
+    actions_.push_back({kind, point_x, point_y, base::TimeDelta(), i});
+  }
+  // The verify baseline is read immediately before the first press (or before
+  // the resume, when the caller reset it), then the schedule starts.
+  if (program_resume_ && !verify_.empty() && !verify_baseline_taken_) {
+    ReadVerifyBaseline(
+        base::BindOnce(&CaptchaExecutor::StartProgramSchedule,
+                       weak_factory_.GetWeakPtr()));
+    return;
+  }
+  StartProgramSchedule();
+}
+
+void CaptchaExecutor::StartProgramSchedule() {
+  if (finished_) {
+    return;
+  }
+  timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
+}
+
+void CaptchaExecutor::ProgramPark(size_t step_index) {
+  timer_.Stop();
+  // The registry owns the 30 s parked budget; no executor watchdog runs while
+  // the caller decides whether to continue.
+  watchdog_.Stop();
+  program_parked_ = true;
+  program_last_index_ = static_cast<int>(step_index);
+  execute_ms_ = (base::TimeTicks::Now() - press_at_).InMilliseconds();
+  execute_measured_ = true;
+  CaptchaExecResult result;
+  result.outcome = "parked";
+  result.parked = true;
+  result.acted = acted_;
+  result.execute_ms = execute_ms_;
+  result.program_parked = true;
+  result.program_last_index = program_last_index_;
+  result.program_steps = static_cast<int>(program_.steps.size());
+  result.program_reads = std::move(program_reads_);
+  result.program_box_min_x = program_box_min_x_;
+  result.program_box_min_y = program_box_min_y_;
+  result.program_box_max_x = program_box_max_x_;
+  result.program_box_max_y = program_box_max_y_;
+  result.detail = base::StrCat(
+      {"events=", base::NumberToString(events_sent_), " steps=",
+       base::NumberToString(program_.steps.size()), " park=",
+       base::NumberToString(step_index)});
+  pending_result_ = std::move(result);
+  PostPendingResult();
+}
+
+void CaptchaExecutor::OnProgramRead(
+    size_t step_index,
+    base::expected<std::vector<CaptchaElementRef>, CollectError> result) {
+  if (!started_ || finished_) {
+    return;
+  }
+  if (!result.has_value()) {
+    Finish("error", "execute-failed",
+           base::StrCat({"the read step ", base::NumberToString(step_index),
+                         " failed"}));
+    return;
+  }
+  for (const CaptchaElementRef& ref : *result) {
+    program_reads_.push_back(
+        base::DictValue()
+            .Set("selectorIndex", ref.selector_index)
+            .Set("index", ref.index)
+            .Set("count", ref.count)
+            .Set("rect", base::DictValue()
+                             .Set("x", ref.box.x)
+                             .Set("y", ref.box.y)
+                             .Set("w", ref.box.width)
+                             .Set("h", ref.box.height))
+            .Set("angleDeg", ref.angle_deg)
+            .Set("visible", ref.visible)
+            .Set("canvasHash", ref.canvas_hash)
+            .Set("imgSrcLen", ref.img_src_len));
+  }
+  ++action_index_;
+  if (action_index_ >= actions_.size()) {
+    FinishProgramEnd();
+    return;
+  }
+  ScheduleNextAction();
+}
+
+void CaptchaExecutor::FinishProgramEnd() {
+  if (finished_) {
+    return;
+  }
+  if (mode_ != Mode::kProgram) {
+    StartVerify();
+    return;
+  }
+  if (press_open_) {
+    Finish("error", "bad-program",
+           "the program ended with the button still down");
+    return;
+  }
+  StartVerify();
+}
+
+void CaptchaExecutor::ScheduleNextAction() {
+  const base::TimeDelta delay = actions_[action_index_].delay;
+  // Never sleep past the hard stop (Manager: gap = min(delay, left())).
+  const base::TimeDelta left = hard_stop_ - base::TimeTicks::Now();
+  timer_.Start(FROM_HERE, std::min(delay, std::max(base::TimeDelta(), left)),
+               this, &CaptchaExecutor::Tick);
+}
+
 void CaptchaExecutor::StartGesture() {
   if (finished_) {
     return;
@@ -1147,6 +1491,14 @@ void CaptchaExecutor::Tick() {
   const base::TimeTicks now = base::TimeTicks::Now();
   if (now >= hard_stop_) {
     DeadlineExceeded();
+    return;
+  }
+  // ITEM 6: the program's verify baseline is read immediately before its first
+  // press (a resume read it before the schedule instead).
+  if (mode_ == Mode::kProgram && !verify_baseline_taken_ && !verify_.empty() &&
+      actions_[action_index_].kind == GestureAction::Kind::kDown) {
+    ReadVerifyBaseline(
+        base::BindOnce(&CaptchaExecutor::Tick, weak_factory_.GetWeakPtr()));
     return;
   }
   const GestureAction action = actions_[action_index_];
@@ -1200,6 +1552,23 @@ void CaptchaExecutor::Tick() {
       press_open_ = false;  // sent or not, we are past the schedule
       break;
     }
+    case GestureAction::Kind::kWait: {
+      // The wait was the delay before this action; nothing to send.
+      break;
+    }
+    case GestureAction::Kind::kRead: {
+      // Pause the schedule while the read runs; OnProgramRead resumes it.
+      const CaptchaProgramStep& step = program_.steps[action.step];
+      ReadCaptchaElements(
+          frame_, program_.root_selector, step.selectors, /*all=*/true,
+          base::BindOnce(&CaptchaExecutor::OnProgramRead,
+                         weak_factory_.GetWeakPtr(), action.step));
+      return;
+    }
+    case GestureAction::Kind::kPark: {
+      ProgramPark(action.step);
+      return;
+    }
   }
   ++action_index_;
   if (action_index_ >= actions_.size()) {
@@ -1212,6 +1581,10 @@ void CaptchaExecutor::Tick() {
       // is the whole result.
       Finish("clicked", std::string(),
              base::StrCat({"events=", base::NumberToString(events_sent_)}));
+      return;
+    }
+    if (mode_ == Mode::kProgram) {
+      FinishProgramEnd();
       return;
     }
     StartVerify();
@@ -1557,6 +1930,15 @@ void CaptchaExecutor::Finish(const std::string& outcome,
   }
   result.execute_ms = execute_ms_;
   result.detail = detail;
+  if (mode_ == Mode::kProgram) {
+    // The audit ring's step count covers verdicts and errors too (a park
+    // result sets its own).
+    result.program_steps = static_cast<int>(program_.steps.size());
+    result.program_box_min_x = program_box_min_x_;
+    result.program_box_min_y = program_box_min_y_;
+    result.program_box_max_x = program_box_max_x_;
+    result.program_box_max_y = program_box_max_y_;
+  }
 
   // Posted, never inline: an observer notification / dropped-mojo-callback
   // teardown must not run caller code inside it (the reply arrives as a
@@ -1632,6 +2014,11 @@ void CaptchaExecutor::RenderFrameDeleted(
     // A parked crawl has no verdict to read: the press died with the widget.
     // The registry's safety timer ends the session (Cancel/release) and the
     // next finish call reports the failure.
+    press_open_ = false;
+    return;
+  }
+  if (mode_ == Mode::kProgram && program_parked_) {
+    // Same for a parked program: the registry's 30 s safety ends the session.
     press_open_ = false;
     return;
   }

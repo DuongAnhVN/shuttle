@@ -178,6 +178,17 @@ class CaptchaRegistry {
   // capture-captcha-elements: root-scoped rendered/source pictures of up to 8
   // matched elements (ITEM 5), with the public size caps and <=30 calls/min.
   void CaptureElements(const base::DictValue& args, ToolCallback callback);
+  // run-captcha-gesture: plays one trusted-input program (ITEM 6); `park`
+  // leaves the button down and answers parked. `caller_class` is "admin" or
+  // "scoped" (the audit ring's fixed vocabulary).
+  void RunGesture(const base::DictValue& args,
+                  std::string_view caller_class,
+                  ToolCallback callback);
+  // continue-captcha-gesture: plays the remaining steps of a parked program,
+  // then releases and answers the verdict.
+  void ContinueGesture(const base::DictValue& args,
+                       std::string_view caller_class,
+                       ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -240,6 +251,14 @@ class CaptchaRegistry {
     // captures/minute, per challenge).
     std::deque<base::TimeTicks> element_reads;
     std::deque<base::TimeTicks> element_captures;
+    // Gesture program (ITEM 6): the parked session, its 30 s safety, the acted
+    // attempt window (<=3 per 10 minutes) and the caller class for the audit.
+    bool program_running = false;
+    bool program_parked = false;
+    base::OneShotTimer program_safety;
+    std::deque<base::TimeTicks> acted_attempts;
+    std::string program_caller_class;
+    std::string program_anchor;  // the anchor the parked run continues with
 
     base::WeakPtrFactory<Challenge> weak_factory{this};  // must stay last
   };
@@ -293,6 +312,33 @@ class CaptchaRegistry {
   // slug; fills `frame` on success. Nothing page-provided is exposed.
   std::string ElementToolProblem(Challenge* challenge,
                                  content::RenderFrameHost** frame);
+
+  // --- Gesture programs (ITEM 6) ---------------------------------------------
+  // One audit entry (VLOG only, never images): the fixed caller class, the
+  // challenge/rule identity, the tool, the step count, the bounding box of the
+  // gesture points and the outcome.
+  struct GestureAudit {
+    std::string caller_class;
+    std::string challenge_id;
+    std::string rule_id;
+    std::string rule_hash;
+    std::string tool;
+    size_t steps = 0;
+    double min_x = 0;
+    double min_y = 0;
+    double max_x = 0;
+    double max_y = 0;
+    std::string outcome;
+  };
+  void LogGestureAudit(GestureAudit audit);
+  void OnProgramResult(base::WeakPtr<Challenge> challenge,
+                       uint64_t attempt,
+                       std::string caller_class,
+                       CaptchaExecResult result);
+  void OnProgramSafetyTimeout(base::WeakPtr<Challenge> challenge,
+                              uint64_t attempt);
+  void ClearProgram(Challenge* challenge);
+  bool AnyProgramActive() const;
 
   Challenge* FindLiveChallenge(content::WebContents* contents,
                                const std::string& frame_key,
@@ -364,6 +410,9 @@ class CaptchaRegistry {
   // Executors whose callback ran inside their own method: destroyed on the
   // next task.
   std::vector<std::unique_ptr<CaptchaExecutor>> retired_executors_;
+
+  // Gesture audit ring (ITEM 6): the last 64 programs' metadata, VLOG only.
+  std::deque<GestureAudit> gesture_audit_;
 
   // Must stay last.
   base::WeakPtrFactory<CaptchaRegistry> weak_factory_{this};

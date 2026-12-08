@@ -360,8 +360,45 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   old capture
   is stale by definition). No events, no status/revision change, no collection is started by this tool, and no image,
   hash, selector or URL is returned.
-- **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl included), answers the running
-  solve `error/cancelled`, unlocks the tab: `{ok:true, state, ruleHash}`.
+- **`read-captcha-elements {challengeId, selectors[1..8], all?}`**: root-scoped numeric read, no input. Each
+  selector is resolved with `root.querySelectorAll` inside the challenge's frame (the rule's `detect.root`, never
+  `document`; a match outside the root is simply not returned). `all` enumerates every match, otherwise only match
+  `index 0` of each selector. The reply is numbers only: `{challengeId, ruleHash, elements:[{selectorIndex, index,
+  count, rect:{x,y,w,h}, angleDeg, visible, canvasHash, imgSrcLen}]}` — `angleDeg` is parsed from the computed
+  transform matrix, `canvasHash` is a short bounded canvas signature (largest canvases fall back to their pixel
+  dimensions, a tainted canvas too, never its pixels), `imgSrcLen` is the image source length. No text, attributes,
+  src or HTML ever crosses the boundary. Gates: challenge live, a stored capture (for the root box), root sanity and
+  a live frame; refusals use the existing slugs. At most **10 calls/second per challenge** (`rate-limited`), and the
+  call never emits events or changes challenge state.
+- **`capture-captcha-elements {challengeId, selectors[1..8], mode? "rendered"|"source"}`**: root-scoped pictures of
+  up to 8 matched elements, the only element tool that returns images (like `get-captcha-challenge`). `rendered`
+  (default) is `CopyFromSurface` of each element's box; `source` reads the element's own canvas/img bytes, with the
+  collector's existing validated-image path (base64 decode + PNG header + 2 MB image guard). Public caps:
+  ≤ 8 elements (`too-many-elements`), ≤ 1024×1024 CSS px per element box at DPR ≤ 2 and ≤ 2 MB per PNG, ≤ 8 MB per
+  call (`element-too-large`), ≤ 30 calls/minute per challenge (`rate-limited`). Reply: `{challengeId, ruleHash,
+  images:[{index, selectorIndex, mime, b64, width, height, source}]}`; an element whose box cannot be captured (hidden
+  tab, Viz timeout) or has no source is simply absent. Same liveness/root-sanity gates as the read, no input, no
+  events.
+- **`run-captcha-gesture {challengeId, anchor, steps[1..300], verify?}`**: plays one trusted-input program through
+  the same executor path as the other gestures (no DevTools). `anchor` is a CSS selector inside the challenge root;
+  every step coordinate is relative to the anchor's **rect centre** and must fall inside the challenge root expanded
+  by 16 px — a point outside refuses the whole program with `outside-root` **before any input** (never clamped).
+  Steps: `press`/`move`/`release`/`click{x, y, clickCount?}`, `wait{ms 0..15000}`, `read{selectors[1..8]}`,
+  `park`. A program ends either with `release` (then the transition-based verdict runs; the baseline is read
+  immediately before the first press) or with `park` as its last step: the button stays **down**, the tab stays
+  locked, and the reply is `{challengeId, ruleHash, parked:true, lastIndex, reads}` where `reads` is the numeric
+  `read-captcha-elements` shape of every read step. Caps: ≤ 300 steps counting reads, ≤ 15 s of **active** gesture
+  time per stretch (button down and the program running), one active gesture browser-wide (`busy`), ≤ 3 admitted
+  attempts per challenge per 10 minutes (`attempt-cap`), plus the usual liveness/root-sanity gates. The caller class
+  (`admin` when the request carried a verified admin credential, `scoped` otherwise), rule identity, step count,
+  bounding box of the points and outcome go to a VLOG-only audit ring — never images.
+- **`continue-captcha-gesture {challengeId, steps, verify?}`**: finishes a parked program: the remaining
+  `move`/`wait`/`read` steps (no `press`/`click`/`park`), ending with `release`. A **fresh** verify baseline is read
+  immediately before the resume (conditions already true there are inert), then the release and the usual verdict
+  wait. The parked press must be continued within 30 s (`gesture-timeout` releases it and unlocks the tab);
+  `no-session` without a parked program of that challenge. The resumed stretch gets its own ≤ 15 s active budget.
+- **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl or gesture program included),
+  answers the running solve `error/cancelled`, unlocks the tab: `{ok:true, state, ruleHash}`.
 - **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual
   `RecheckChallenge` source/screenshot paths (`scroll=false`). Does not collect, solve, send input, change challenge
   status/revision or emit events. The request-time detector hook is skipped. Production recheck stays fail-fast;

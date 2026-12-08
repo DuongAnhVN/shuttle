@@ -506,6 +506,24 @@ std::string LegacyRoleCode(std::string_view name) {
   return std::string(name);
 }
 
+// A numeric field that accepts JSON ints and doubles (base::DictValue keeps
+// them as distinct types).
+bool FindNumber(const base::DictValue& dict, std::string_view key, double* out) {
+  const base::Value* value = dict.Find(key);
+  if (!value) {
+    return false;
+  }
+  if (value->is_double()) {
+    *out = value->GetDouble();
+    return true;
+  }
+  if (value->is_int()) {
+    *out = static_cast<double>(value->GetInt());
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 // Chromium style: classes with non-trivial members declared in a header get
@@ -859,6 +877,244 @@ bool CaptchaRateAllow(std::deque<base::TimeTicks>* calls,
     return false;
   }
   calls->push_back(now);
+  return true;
+}
+
+CaptchaProgramStep::CaptchaProgramStep() = default;
+CaptchaProgramStep::CaptchaProgramStep(const CaptchaProgramStep&) = default;
+CaptchaProgramStep& CaptchaProgramStep::operator=(const CaptchaProgramStep&) =
+    default;
+CaptchaProgramStep::CaptchaProgramStep(CaptchaProgramStep&&) = default;
+CaptchaProgramStep& CaptchaProgramStep::operator=(CaptchaProgramStep&&) =
+    default;
+CaptchaProgramStep::~CaptchaProgramStep() = default;
+
+bool ParseCaptchaProgramSteps(const base::ListValue& steps,
+                              std::vector<CaptchaProgramStep>* out,
+                              std::string* error) {
+  auto fail = [&](std::string message) {
+    if (error) {
+      *error = std::move(message);
+    }
+    return false;
+  };
+  if (steps.empty() || steps.size() > kMaxCaptchaProgramSteps) {
+    return fail("steps takes 1..300 entries");
+  }
+  std::vector<CaptchaProgramStep> parsed;
+  for (size_t index = 0; index < steps.size(); ++index) {
+    const base::DictValue* dict = steps[index].GetIfDict();
+    if (!dict) {
+      return fail(base::StrCat({"step ", base::NumberToString(index),
+                                " is an object"}));
+    }
+    const std::string prefix =
+        base::StrCat({"step ", base::NumberToString(index), ": "});
+    const std::string* type = dict->FindString("type");
+    if (!type) {
+      return fail(prefix + "type is required");
+    }
+    CaptchaProgramStep step;
+    bool needs_point = false;
+    if (*type == "press") {
+      step.kind = CaptchaProgramStepKind::kPress;
+      needs_point = true;
+    } else if (*type == "move") {
+      step.kind = CaptchaProgramStepKind::kMove;
+      needs_point = true;
+    } else if (*type == "release") {
+      step.kind = CaptchaProgramStepKind::kRelease;
+      needs_point = true;
+    } else if (*type == "click") {
+      step.kind = CaptchaProgramStepKind::kClick;
+      needs_point = true;
+    } else if (*type == "wait") {
+      step.kind = CaptchaProgramStepKind::kWait;
+    } else if (*type == "read") {
+      step.kind = CaptchaProgramStepKind::kRead;
+    } else if (*type == "park") {
+      step.kind = CaptchaProgramStepKind::kPark;
+    } else {
+      return fail(prefix + "unknown type");
+    }
+    // Unknown keys are refused: the wire is strict like every other tool.
+    for (const auto [key, value] : *dict) {
+      const bool known =
+          key == "type" || key == "x" || key == "y" || key == "ms" ||
+          key == "clickCount" || key == "selectors";
+      if (!known) {
+        return fail(prefix + base::StrCat({"unknown key ", key}));
+      }
+      const bool allowed =
+          (key == "x" || key == "y") ? needs_point
+          : key == "clickCount"     ? step.kind == CaptchaProgramStepKind::kClick
+          : key == "ms"             ? step.kind == CaptchaProgramStepKind::kWait
+          : key == "selectors"      ? step.kind == CaptchaProgramStepKind::kRead
+                                    : true;
+      if (!allowed) {
+        return fail(prefix + base::StrCat({key, " is not valid for this type"}));
+      }
+    }
+    if (needs_point) {
+      if (!FindNumber(*dict, "x", &step.x) ||
+          !FindNumber(*dict, "y", &step.y)) {
+        return fail(prefix + "x and y are required");
+      }
+      if (!std::isfinite(step.x) || !std::isfinite(step.y) ||
+          std::abs(step.x) > 16384.0 || std::abs(step.y) > 16384.0) {
+        return fail(prefix + "x/y must be finite within 16384");
+      }
+      if (step.kind == CaptchaProgramStepKind::kClick) {
+        step.click_count = dict->FindInt("clickCount").value_or(1);
+        if (step.click_count < 1 || step.click_count > 3) {
+          return fail(prefix + "clickCount is 1..3");
+        }
+      }
+    }
+    if (step.kind == CaptchaProgramStepKind::kWait) {
+      const std::optional<int> ms = dict->FindInt("ms");
+      if (!ms || *ms < 0 || *ms > 15000) {
+        return fail(prefix + "ms is required, 0..15000");
+      }
+      step.ms = *ms;
+    }
+    if (step.kind == CaptchaProgramStepKind::kRead) {
+      const base::ListValue* selectors = dict->FindList("selectors");
+      if (!selectors || selectors->empty() || selectors->size() > 8) {
+        return fail(prefix + "selectors takes 1..8 entries");
+      }
+      for (const base::Value& item : *selectors) {
+        const std::string* selector = item.GetIfString();
+        if (!selector || !IsValidCaptchaActionSelector(*selector)) {
+          return fail(prefix + "bad selector");
+        }
+        step.selectors.push_back(*selector);
+      }
+    }
+    parsed.push_back(std::move(step));
+  }
+  *out = std::move(parsed);
+  return true;
+}
+
+bool CaptchaProgramWellFormed(const std::vector<CaptchaProgramStep>& steps,
+                              bool is_continue,
+                              std::string* error) {
+  auto fail = [&](std::string message) {
+    if (error) {
+      *error = std::move(message);
+    }
+    return false;
+  };
+  if (steps.empty()) {
+    return fail("empty program");
+  }
+  // A continued program starts with the button already down from the park.
+  bool pressed = is_continue;
+  for (size_t i = 0; i < steps.size(); ++i) {
+    const CaptchaProgramStep& step = steps[i];
+    const std::string where =
+        base::StrCat({"step ", base::NumberToString(i), ": "});
+    if (step.kind == CaptchaProgramStepKind::kPress ||
+        step.kind == CaptchaProgramStepKind::kClick) {
+      if (is_continue) {
+        return fail(where + "a continued program moves and releases only");
+      }
+      if (pressed) {
+        return fail(where + "already pressed");
+      }
+      pressed = step.kind == CaptchaProgramStepKind::kPress;
+    } else if (step.kind == CaptchaProgramStepKind::kRelease) {
+      if (!pressed) {
+        return fail(where + "release without press");
+      }
+      pressed = false;
+    } else if (step.kind == CaptchaProgramStepKind::kPark) {
+      if (is_continue) {
+        return fail(where + "a continued program must release");
+      }
+      if (!pressed) {
+        return fail(where + "park without press");
+      }
+      if (i + 1 != steps.size()) {
+        return fail(where + "park must be the last step");
+      }
+    }
+  }
+  if (pressed) {
+    return fail("the program ends with the button down (release or park)");
+  }
+  if (is_continue && steps.back().kind != CaptchaProgramStepKind::kRelease) {
+    return fail("a continued program must end with release");
+  }
+  return true;
+}
+
+bool CaptchaProgramWaitsFit(const std::vector<CaptchaProgramStep>& steps,
+                            base::TimeDelta* total) {
+  base::TimeDelta sum;
+  for (const CaptchaProgramStep& step : steps) {
+    if (step.kind == CaptchaProgramStepKind::kWait) {
+      sum += base::Milliseconds(step.ms);
+    }
+  }
+  if (total) {
+    *total = sum;
+  }
+  return sum <= kCaptchaActiveGestureLimit;
+}
+
+bool CaptchaProgramPointInsideRoot(double point_x,
+                                   double point_y,
+                                   double root_x,
+                                   double root_y,
+                                   double root_width,
+                                   double root_height) {
+  if (!std::isfinite(point_x) || !std::isfinite(point_y) ||
+      !std::isfinite(root_x) || !std::isfinite(root_y) ||
+      !std::isfinite(root_width) || !std::isfinite(root_height) ||
+      root_width <= 0.0 || root_height <= 0.0) {
+    return false;
+  }
+  return point_x >= root_x - kCaptchaGestureMarginPx &&
+         point_y >= root_y - kCaptchaGestureMarginPx &&
+         point_x <= root_x + root_width + kCaptchaGestureMarginPx &&
+         point_y <= root_y + root_height + kCaptchaGestureMarginPx;
+}
+
+bool ParseCaptchaVerifyOverride(const base::DictValue& verify,
+                                CaptchaMarkerRule* success,
+                                CaptchaMarkerRule* failure,
+                                std::string* error) {
+  auto fail = [&](std::string message) {
+    if (error) {
+      *error = std::move(message);
+    }
+    return false;
+  };
+  for (const auto [key, value] : verify) {
+    if (key != "success" && key != "failure") {
+      return fail(base::StrCat({"verify: unknown key ", key}));
+    }
+    if (!value.GetIfDict()) {
+      return fail(base::StrCat({"verify.", key, " must be an object"}));
+    }
+  }
+  std::vector<CaptchaRulesError> errors;
+  if (const base::DictValue* dict = verify.FindDict("success")) {
+    if (!dict->empty() &&
+        !ParseMarker(*dict, /*allow_url=*/true, "verify.success", success,
+                     &errors)) {
+      return fail(errors.empty() ? "bad verify.success" : errors[0].error);
+    }
+  }
+  if (const base::DictValue* dict = verify.FindDict("failure")) {
+    if (!dict->empty() &&
+        !ParseMarker(*dict, /*allow_url=*/true, "verify.failure", failure,
+                     &errors)) {
+      return fail(errors.empty() ? "bad verify.failure" : errors[0].error);
+    }
+  }
   return true;
 }
 

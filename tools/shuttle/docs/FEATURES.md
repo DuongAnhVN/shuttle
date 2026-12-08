@@ -220,6 +220,20 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   (`html`/`body`/`:root`, > 900x900 px, > 60% of the viewport) is checked at detection and again on every challenge
   tool call against the stored viewport; a bad root refuses with no input (`root-sanity`). Every challenge event and
   every Outcome/reset/diagnose/sample reply carries `ruleHash` (sha256 of the canonical rule JSON, first 16 hex).
+- **Element reads and captures (ITEM 4/5):** `read-captcha-elements` is a root-scoped numeric read of arbitrary
+  selectors (rect, matrix angle, visibility, a bounded canvas signature, image source length; never text, attributes,
+  src or HTML) at most 10 calls/second per challenge; `capture-captcha-elements` returns rendered (CopyFromSurface) or
+  source (canvas/img bytes) pictures of up to 8 elements with the public size caps (1024x1024 CSS px at DPR<=2, 2 MB
+  per PNG, 8 MB per call) and at most 30 calls/minute. Both reuse the collector's validated image path, take the same
+  liveness/root-sanity gates, and return `ruleHash`.
+- **Gesture programs (ITEM 6):** `run-captcha-gesture` plays a whole trusted-input program (`press`/`move`/`release`/
+  `click`/`wait`/`read`/`park`) with coordinates relative to an in-root anchor's rect centre; every point must stay
+  inside the challenge root + 16 px (`outside-root`, no clamping) and the whole program is validated before input.
+  `read` returns the numeric element shape; `park` leaves the button down and answers `{parked:true, lastIndex,
+  reads}`; `continue-captcha-gesture` finishes it with the remaining move/wait/read steps, a fresh verify baseline,
+  the release and the verdict. Caps: <=300 steps, <=15 s active per stretch, <=30 s parked (`gesture-timeout`),
+  one active gesture browser-wide, <=3 admitted attempts per challenge per 10 min (`attempt-cap`). A VLOG-only audit
+  ring records caller class (`admin`/`scoped`), rule identity, tool, step count, point bounding box and outcome.
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

@@ -49,6 +49,9 @@ struct ToolContext {
   raw_ptr<ShuttleService> service;
   // Host header of the MCP request ("127.0.0.1:9222"), for CDP URLs.
   std::string host;
+  // True when the request carried a verified admin credential (the audit
+  // ring's "admin" caller class; otherwise "scoped").
+  bool admin = false;
 };
 
 using ToolFunction = void (*)(const ToolContext& context,

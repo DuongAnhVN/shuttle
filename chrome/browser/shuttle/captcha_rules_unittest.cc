@@ -668,6 +668,168 @@ TEST(CaptchaRulesHashTest, PuzzleSlideCanonicalIdentityIsPinned) {
   EXPECT_EQ(CaptchaRuleHash(rule), "3d09f2f279440594");
 }
 
+// --- Gesture programs (ITEM 6) --------------------------------------------------------
+
+namespace {
+
+base::ListValue ProgramSteps(const char* json) {
+  std::optional<base::Value> value =
+      base::JSONReader::Read(json, base::JSON_PARSE_RFC);
+  CHECK(value && value->is_list());
+  return std::move(value->GetList());
+}
+
+}  // namespace
+
+TEST(CaptchaRulesProgramTest, ParsesTheStepVocabulary) {
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"press","x":10,"y":-4},
+        {"type":"move","x":20,"y":0},
+        {"type":"wait","ms":250},
+        {"type":"click","x":0,"y":0,"clickCount":2},
+        {"type":"read","selectors":[".tile",".status"]},
+        {"type":"release","x":20,"y":0},
+        {"type":"park"}
+      ])"),
+      &steps, &error))
+      << error;
+  ASSERT_EQ(steps.size(), 7u);
+  EXPECT_EQ(steps[0].kind, CaptchaProgramStepKind::kPress);
+  EXPECT_DOUBLE_EQ(steps[0].x, 10.0);
+  EXPECT_DOUBLE_EQ(steps[0].y, -4.0);
+  EXPECT_EQ(steps[2].kind, CaptchaProgramStepKind::kWait);
+  EXPECT_EQ(steps[2].ms, 250);
+  EXPECT_EQ(steps[3].click_count, 2);
+  ASSERT_EQ(steps[4].selectors.size(), 2u);
+  EXPECT_EQ(steps[4].selectors[1], ".status");
+  // The parser only checks types/fields; well-formedness is a separate gate.
+  EXPECT_TRUE(CaptchaProgramWellFormed(
+      std::vector<CaptchaProgramStep>{steps[0], steps[5]},
+      /*is_continue=*/false, &error))
+      << error;
+}
+
+TEST(CaptchaRulesProgramTest, RejectsBadStepsAndCaps) {
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  auto rejected = [&](const char* json) {
+    return !ParseCaptchaProgramSteps(ProgramSteps(json), &steps, &error);
+  };
+  EXPECT_TRUE(rejected(R"([{"type":"fly","x":1,"y":1}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"move","x":1,"y":1,"z":2}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"move","x":1}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"move","x":1,"y":1e9}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"wait"}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"wait","ms":15001}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"click","x":0,"y":0,"clickCount":4}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"read","selectors":[]}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"read","selectors":[""]}])"));
+  // The step cap counts every step (reads included): 301 entries are refused.
+  std::string many = "[";
+  for (int i = 0; i < 301; ++i) {
+    many += i ? "," : "";
+    many += R"({"type":"wait","ms":0})";
+  }
+  many += "]";
+  EXPECT_TRUE(rejected(many.c_str()));
+}
+
+TEST(CaptchaRulesProgramTest, WellFormednessAndContinueRules) {
+  std::vector<CaptchaProgramStep> program;
+  std::string error;
+  auto parse = [&](const char* json, bool is_continue) {
+    if (!ParseCaptchaProgramSteps(ProgramSteps(json), &program, &error)) {
+      return false;
+    }
+    return CaptchaProgramWellFormed(program, is_continue, &error);
+  };
+  EXPECT_TRUE(parse(R"([{"type":"press","x":0,"y":0},
+                        {"type":"move","x":5,"y":0},
+                        {"type":"release","x":5,"y":0}])", false))
+      << error;
+  EXPECT_TRUE(parse(R"([{"type":"press","x":0,"y":0},
+                        {"type":"park"}])", false))
+      << error;
+  // No release: the button would stay down without a park.
+  EXPECT_FALSE(parse(R"([{"type":"press","x":0,"y":0}])", false));
+  // A park must be the last step and must follow a press.
+  EXPECT_FALSE(parse(R"([{"type":"press","x":0,"y":0},
+                         {"type":"park"},
+                         {"type":"release","x":0,"y":0}])", false));
+  EXPECT_FALSE(parse(R"([{"type":"move","x":0,"y":0},
+                         {"type":"park"}])", false));
+  // A continued program moves/releases only, and must end with the release.
+  EXPECT_TRUE(parse(R"([{"type":"move","x":5,"y":0},
+                        {"type":"release","x":5,"y":0}])", true))
+      << error;
+  EXPECT_FALSE(parse(R"([{"type":"press","x":0,"y":0},
+                         {"type":"release","x":0,"y":0}])", true));
+  EXPECT_FALSE(parse(R"([{"type":"click","x":0,"y":0},
+                         {"type":"release","x":0,"y":0}])", true));
+  EXPECT_FALSE(parse(R"([{"type":"move","x":5,"y":0}])", true));
+}
+
+TEST(CaptchaRulesProgramTest, ActiveAndParkedBudgets) {
+  // Active stretch <= 15 s, parked <= 30 s (the executor/registry enforce the
+  // wall clock; these are the shared constants the parser and tests agree on).
+  EXPECT_EQ(kCaptchaActiveGestureLimit, base::Seconds(15));
+  EXPECT_EQ(kCaptchaParkedGestureLimit, base::Seconds(30));
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([{"type":"wait","ms":8000},{"type":"wait","ms":7000}])"),
+      &steps, &error));
+  base::TimeDelta total;
+  EXPECT_FALSE(CaptchaProgramWaitsFit(steps, &total));
+  EXPECT_EQ(total, base::Seconds(15));
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([{"type":"wait","ms":7000},{"type":"wait","ms":7000}])"),
+      &steps, &error));
+  EXPECT_TRUE(CaptchaProgramWaitsFit(steps, nullptr));
+}
+
+TEST(CaptchaRulesProgramTest, PointsMustStayInsideTheRoot) {
+  // root [100, 100] + 340x400, margin 16 px.
+  EXPECT_TRUE(CaptchaProgramPointInsideRoot(116, 116, 100, 100, 340, 400));
+  EXPECT_TRUE(CaptchaProgramPointInsideRoot(84, 84, 100, 100, 340, 400));
+  EXPECT_TRUE(CaptchaProgramPointInsideRoot(456, 516, 100, 100, 340, 400));
+  EXPECT_FALSE(CaptchaProgramPointInsideRoot(83.9, 300, 100, 100, 340, 400));
+  EXPECT_FALSE(CaptchaProgramPointInsideRoot(300, 516.1, 100, 100, 340, 400));
+  // A degenerate or non-finite root refuses every point.
+  EXPECT_FALSE(CaptchaProgramPointInsideRoot(100, 100, 100, 100, 0, 400));
+  EXPECT_FALSE(
+      CaptchaProgramPointInsideRoot(std::nan(""), 100, 100, 100, 340, 400));
+}
+
+TEST(CaptchaRulesProgramTest, VerifyOverrideUsesTheRuleShape) {
+  CaptchaMarkerRule success;
+  CaptchaMarkerRule failure;
+  std::string error;
+  EXPECT_TRUE(ParseCaptchaVerifyOverride(
+      ParseDict(R"({"success":{"text":"ok","url":"/done"},
+                   "failure":{"selector":".no"}})"),
+      &success, &failure, &error))
+      << error;
+  EXPECT_EQ(success.text, "ok");
+  EXPECT_EQ(success.url, "/done");
+  EXPECT_EQ(failure.selector, ".no");
+  // An empty object yields no predicates; an empty marker is allowed too.
+  EXPECT_TRUE(ParseCaptchaVerifyOverride(ParseDict("{}"), &success, &failure,
+                                         &error));
+  EXPECT_TRUE(success.empty());
+  EXPECT_TRUE(ParseCaptchaVerifyOverride(
+      ParseDict(R"({"success":{}})"), &success, &failure, &error));
+  EXPECT_TRUE(success.empty());
+  // Unknown keys and non-object markers are refused, like the rule parser.
+  EXPECT_FALSE(ParseCaptchaVerifyOverride(
+      ParseDict(R"({"predicates":[]})"), &success, &failure, &error));
+  EXPECT_FALSE(ParseCaptchaVerifyOverride(
+      ParseDict(R"({"success":"ok"})"), &success, &failure, &error));
+}
+
 // --- CaptchaRateAllow (ITEM 4/5 caps) -------------------------------------------------
 
 TEST(CaptchaRulesRateTest, SlidingWindowCapsAndRecovers) {

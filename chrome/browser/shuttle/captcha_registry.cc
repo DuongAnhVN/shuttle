@@ -12,6 +12,7 @@
 
 #include "base/check_op.h"
 #include "base/functional/bind.h"
+#include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/rand_util.h"
 #include "base/strings/strcat.h"
@@ -630,8 +631,9 @@ void CaptchaRegistry::RetireChallenge(Challenge* challenge,
     // A slide run (or a crawl's finish) answers its own verdict shortly, so a
     // retirement waits for it; a crawl that only holds the press has nothing
     // to wait for and is aborted (and released) now.
-    const bool crawl_holds_press =
-        challenge->crawl_sampling || challenge->crawl_parked;
+    const bool crawl_holds_press = challenge->crawl_sampling ||
+                                   challenge->crawl_parked ||
+                                   challenge->program_parked;
     if (challenge->executor && challenge->state == "executing" &&
         !crawl_holds_press && reason != "tab-closed") {
       challenge->retire_after_solve = true;
@@ -1721,6 +1723,307 @@ void CaptchaRegistry::CaptureElements(const base::DictValue& args,
           challenge_id, rule_hash, std::move(callback)));
 }
 
+// --- Gesture programs (ITEM 6) --------------------------------------------------
+
+namespace {
+
+// Builds the verify spec of a gesture call: the `verify` object's aliases (the
+// same shape the rule takes), or the rule's own markers when absent.
+bool BuildGestureVerify(const base::DictValue& args,
+                        const CaptchaRule& rule,
+                        CaptchaVerifySpec* spec,
+                        std::string* error) {
+  const base::DictValue* verify = args.FindDict("verify");
+  if (!verify) {
+    *spec = ToVerifySpec(rule);
+    return true;
+  }
+  CaptchaMarkerRule success;
+  CaptchaMarkerRule failure;
+  if (!ParseCaptchaVerifyOverride(*verify, &success, &failure, error)) {
+    return false;
+  }
+  CaptchaRule copy = rule;
+  copy.success = success;
+  copy.failure = failure;
+  copy.has_success = !success.empty();
+  copy.has_failure = !failure.empty();
+  *spec = ToVerifySpec(copy);
+  return true;
+}
+
+}  // namespace
+
+bool CaptchaRegistry::AnyProgramActive() const {
+  for (const auto& [id, challenge] : challenges_) {
+    if (challenge->program_running || challenge->program_parked) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CaptchaRegistry::ClearProgram(Challenge* challenge) {
+  if (!challenge) {
+    return;
+  }
+  challenge->program_safety.Stop();
+  challenge->program_running = false;
+  challenge->program_parked = false;
+  challenge->program_caller_class.clear();
+}
+
+void CaptchaRegistry::LogGestureAudit(GestureAudit audit) {
+  // Metadata only, VLOG: no image, hash or page-provided string is logged.
+  VLOG(1) << "captcha-gesture caller=" << audit.caller_class
+          << " challenge=" << audit.challenge_id << " rule=" << audit.rule_id
+          << " ruleHash=" << audit.rule_hash << " tool=" << audit.tool
+          << " steps=" << audit.steps << " box=" << audit.min_x << ","
+          << audit.min_y << ".." << audit.max_x << "," << audit.max_y
+          << " outcome=" << audit.outcome;
+  gesture_audit_.push_back(std::move(audit));
+  while (gesture_audit_.size() > 64) {
+    gesture_audit_.pop_front();
+  }
+}
+
+void CaptchaRegistry::RunGesture(const base::DictValue& args,
+                                 std::string_view caller_class,
+                                 ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  const std::string* anchor = args.FindString("anchor");
+  const base::ListValue* steps_value = args.FindList("steps");
+  if (!id || id->empty() || !anchor ||
+      !IsValidCaptchaActionSelector(*anchor) || !steps_value) {
+    std::move(callback).Run(ToolResult::Error(
+        "run-captcha-gesture needs {challengeId, anchor, steps}"));
+    return;
+  }
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  if (!ParseCaptchaProgramSteps(*steps_value, &steps, &error) ||
+      !CaptchaProgramWellFormed(steps, /*is_continue=*/false, &error)) {
+    std::move(callback).Run(
+        ToolResult::Error(base::StrCat({"bad-program: ", error})));
+    return;
+  }
+  base::TimeDelta waits;
+  if (!CaptchaProgramWaitsFit(steps, &waits)) {
+    std::move(callback).Run(
+        ToolResult::Error("bad-program: the waits exceed 15s of active time"));
+    return;
+  }
+  auto it = challenges_.find(*id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(ToolResult::Error("challenge-not-found: " + *id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + *id));
+    return;
+  }
+  // One active gesture browser-wide; a live solve/crawl/capture also owns the
+  // input of this tab.
+  if (IsBusyState(challenge->state) || challenge->collect_in_flight ||
+      AnyCrawlActive() || AnyProgramActive() || diagnostics_in_flight_ > 0) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  content::RenderFrameHost* frame = nullptr;
+  const std::string problem = ElementToolProblem(challenge, &frame);
+  if (!problem.empty()) {
+    std::move(callback).Run(ToolResult::Error(problem));
+    return;
+  }
+  // <=3 acted attempts per challenge per 10 minutes. An admitted program counts
+  // as an attempt (it may press): fail closed.
+  if (!CaptchaRateAllow(&challenge->acted_attempts, base::TimeTicks::Now(),
+                        base::Minutes(10), 3)) {
+    std::move(callback).Run(ToolResult::Error("attempt-cap"));
+    return;
+  }
+  CaptchaVerifySpec verify;
+  if (!BuildGestureVerify(args, challenge->rule, &verify, &error)) {
+    std::move(callback).Run(
+        ToolResult::Error(base::StrCat({"bad-verify: ", error})));
+    return;
+  }
+  CaptchaGestureProgram program;
+  program.anchor_selector = *anchor;
+  program.root_selector = challenge->rule.detect.root;
+  program.steps = std::move(steps);
+  challenge->state = "executing";
+  challenge->solve_finished = false;
+  challenge->retire_after_solve = false;
+  challenge->solve_started = base::TimeTicks::Now();
+  const uint64_t attempt = ++challenge->attempt;
+  challenge->solve_callback = std::move(callback);
+  challenge->program_running = true;
+  challenge->program_parked = false;
+  challenge->program_anchor = *anchor;
+  challenge->program_caller_class = std::string(caller_class);
+  challenge->solve_watchdog.Start(
+      FROM_HERE, kCaptchaActiveGestureLimit + base::Seconds(5),
+      base::BindOnce(&CaptchaRegistry::OnSolveDeadline,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt));
+  challenge->executor =
+      std::make_unique<CaptchaExecutor>(challenge->contents, frame);
+  challenge->executor->RunProgram(
+      program, verify, base::TimeTicks::Now() + kCaptchaActiveGestureLimit,
+      base::BindOnce(&CaptchaRegistry::OnProgramResult,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt,
+                     std::string(caller_class),
+                     std::string("run-captcha-gesture")));
+}
+
+void CaptchaRegistry::ContinueGesture(const base::DictValue& args,
+                                      std::string_view caller_class,
+                                      ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  const base::ListValue* steps_value = args.FindList("steps");
+  if (!id || id->empty() || !steps_value) {
+    std::move(callback).Run(ToolResult::Error(
+        "continue-captcha-gesture needs {challengeId, steps}"));
+    return;
+  }
+  auto it = challenges_.find(*id);
+  if (it == challenges_.end() || !IsLiveState(it->second->state)) {
+    std::move(callback).Run(ToolResult::Error("no-session"));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!challenge->program_parked || !challenge->executor) {
+    std::move(callback).Run(ToolResult::Error("no-session"));
+    return;
+  }
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  if (!ParseCaptchaProgramSteps(*steps_value, &steps, &error) ||
+      !CaptchaProgramWellFormed(steps, /*is_continue=*/true, &error)) {
+    std::move(callback).Run(
+        ToolResult::Error(base::StrCat({"bad-program: ", error})));
+    return;
+  }
+  base::TimeDelta waits;
+  if (!CaptchaProgramWaitsFit(steps, &waits)) {
+    std::move(callback).Run(
+        ToolResult::Error("bad-program: the waits exceed 15s of active time"));
+    return;
+  }
+  if (!challenge->collected ||
+      !RootSanityProblem(challenge->rule, *challenge->collected).empty()) {
+    std::move(callback).Run(ToolResult::Error("root-sanity"));
+    return;
+  }
+  CaptchaVerifySpec verify;
+  if (!BuildGestureVerify(args, challenge->rule, &verify, &error)) {
+    std::move(callback).Run(
+        ToolResult::Error(base::StrCat({"bad-verify: ", error})));
+    return;
+  }
+  CaptchaGestureProgram program;
+  program.anchor_selector = challenge->program_anchor;
+  program.root_selector = challenge->rule.detect.root;
+  program.steps = std::move(steps);
+  challenge->program_safety.Stop();
+  challenge->program_parked = false;
+  challenge->program_running = true;
+  challenge->solve_started = base::TimeTicks::Now();
+  challenge->solve_finished = false;
+  const uint64_t attempt = ++challenge->attempt;
+  challenge->solve_callback = std::move(callback);
+  challenge->program_caller_class = std::string(caller_class);
+  challenge->solve_watchdog.Start(
+      FROM_HERE, kCaptchaActiveGestureLimit + base::Seconds(5),
+      base::BindOnce(&CaptchaRegistry::OnSolveDeadline,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt));
+  challenge->state = "executing";
+  challenge->executor->ContinueProgram(
+      program, verify, base::TimeTicks::Now() + kCaptchaActiveGestureLimit,
+      base::BindOnce(&CaptchaRegistry::OnProgramResult,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt,
+                     std::string(caller_class),
+                     std::string("continue-captcha-gesture")));
+}
+
+void CaptchaRegistry::OnProgramResult(base::WeakPtr<Challenge> challenge,
+                                      uint64_t attempt,
+                                      std::string caller_class,
+                                      std::string tool,
+                                      CaptchaExecResult result) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Challenge* ch = challenge.get();
+  if (!ch) {
+    return;
+  }
+  GestureAudit audit;
+  audit.caller_class = caller_class;
+  audit.challenge_id = ch->id;
+  audit.rule_id = ch->rule_id;
+  audit.rule_hash = ch->rule_hash;
+  audit.tool = std::move(tool);
+  audit.steps = static_cast<size_t>(result.program_steps);
+  audit.min_x = result.program_box_min_x;
+  audit.min_y = result.program_box_min_y;
+  audit.max_x = result.program_box_max_x;
+  audit.max_y = result.program_box_max_y;
+  audit.outcome = result.outcome;
+  LogGestureAudit(std::move(audit));
+  if (result.program_parked) {
+    if (ch->attempt != attempt || !IsBusyState(ch->state)) {
+      return;
+    }
+    ch->program_running = false;
+    ch->program_parked = true;
+    ch->solve_watchdog.Stop();
+    // The parked budget (30 s) replaces the active one.
+    ch->program_safety.Start(
+        FROM_HERE, kCaptchaParkedGestureLimit,
+        base::BindOnce(&CaptchaRegistry::OnProgramSafetyTimeout,
+                       weak_factory_.GetWeakPtr(),
+                       ch->weak_factory.GetWeakPtr(), attempt));
+    ToolCallback callback = std::move(ch->solve_callback);
+    ch->solve_callback = ToolCallback();
+    if (!callback) {
+      return;
+    }
+    base::ListValue reads;
+    for (base::DictValue& entry : result.program_reads) {
+      reads.Append(std::move(entry));
+    }
+    base::DictValue value;
+    value.Set("challengeId", ch->id);
+    value.Set("ruleHash", ch->rule_hash);
+    value.Set("parked", true);
+    value.Set("lastIndex", result.program_last_index);
+    value.Set("reads", std::move(reads));
+    std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
+    return;
+  }
+  // A released program's verdict (or an error) takes the ordinary Outcome
+  // path: OnSolved answers it, unlocks the tab and retires the executor.
+  OnSolved(challenge, attempt, std::move(result));
+}
+
+void CaptchaRegistry::OnProgramSafetyTimeout(
+    base::WeakPtr<Challenge> challenge,
+    uint64_t attempt) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Challenge* ch = challenge.get();
+  if (!ch || ch->attempt != attempt || !ch->program_parked) {
+    return;
+  }
+  // The abandoned parked program is released and the challenge unlocked.
+  AbortSolve(ch, "gesture-timeout", "captured");
+}
+
 void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
                                uint64_t attempt,
                                CaptchaExecResult result) {
@@ -1731,6 +2034,7 @@ void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
     return;  // gone with the tab, or an abort already answered this attempt
   }
   ClearCrawl(ch);
+  ClearProgram(ch);
   ch->solve_watchdog.Stop();
   const int64_t total_ms =
       ch->solve_started.is_null()
@@ -1812,6 +2116,7 @@ void CaptchaRegistry::AbortSolve(Challenge* challenge,
                                  const std::string& final_state) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   ClearCrawl(challenge);
+  ClearProgram(challenge);
   if (!IsBusyState(challenge->state)) {
     if (IsLiveState(challenge->state)) {
       challenge->state = final_state;

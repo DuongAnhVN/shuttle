@@ -212,6 +212,84 @@ bool CaptchaRateAllow(std::deque<base::TimeTicks>* calls,
                       base::TimeDelta window,
                       size_t max);
 
+// --- Trusted-input programs (ITEM 6) ---------------------------------------
+//
+// One gesture step (wire: {type, x?, y?, ms?, clickCount?, selectors?}).
+// Coordinates are relative to the anchor element's rect centre, CSS px.
+enum class CaptchaProgramStepKind {
+  kPress,
+  kMove,
+  kRelease,
+  kWait,
+  kClick,
+  kRead,
+  kPark
+};
+
+struct CaptchaProgramStep {
+  CaptchaProgramStep();
+  CaptchaProgramStep(const CaptchaProgramStep&);
+  CaptchaProgramStep& operator=(const CaptchaProgramStep&);
+  CaptchaProgramStep(CaptchaProgramStep&&);
+  CaptchaProgramStep& operator=(CaptchaProgramStep&&);
+  ~CaptchaProgramStep();
+  CaptchaProgramStepKind kind = CaptchaProgramStepKind::kPress;
+  double x = 0;
+  double y = 0;
+  int ms = 0;
+  int click_count = 1;
+  std::vector<std::string> selectors;
+};
+
+// Bounds (ITEM 6): at most 300 steps counting reads, a point margin of 16 px
+// around the challenge root, 15 s per active stretch (button down and the
+// program running) and 30 s parked.
+inline constexpr size_t kMaxCaptchaProgramSteps = 300;
+inline constexpr double kCaptchaGestureMarginPx = 16.0;
+inline constexpr base::TimeDelta kCaptchaActiveGestureLimit = base::Seconds(15);
+inline constexpr base::TimeDelta kCaptchaParkedGestureLimit = base::Seconds(30);
+
+// Strict parse of the `steps` array: 1..300 entries, unknown keys and
+// per-type field rules enforced, coordinates finite within 16384, `wait.ms` in
+// 0..15000, `click.clickCount` in 1..3, `read.selectors` 1..8 data selectors
+// (see kMaxCaptchaActionSelectorLen). On false `error` says which step.
+bool ParseCaptchaProgramSteps(const base::ListValue& steps,
+                              std::vector<CaptchaProgramStep>* out,
+                              std::string* error);
+
+// Structural rules of a program: a park only while pressed; a press must be
+// released or parked; the final step is a release or a park (a program that
+// ends with the button down without a park is refused). "continue" programs
+// (resumed after a park) must end with a release, never a park.
+bool CaptchaProgramWellFormed(const std::vector<CaptchaProgramStep>& steps,
+                              bool is_continue,
+                              std::string* error);
+
+// The declared waits of one active stretch must fit kCaptchaActiveGestureLimit
+// (the executor adds its own step delays). A park ends the stretch; the sum is
+// reported in `total`.
+bool CaptchaProgramWaitsFit(const std::vector<CaptchaProgramStep>& steps,
+                            base::TimeDelta* total);
+
+// A gesture point (root rect, CSS px, expanded by kCaptchaGestureMarginPx): a
+// point outside is refused, never clamped.
+bool CaptchaProgramPointInsideRoot(double point_x,
+                                   double point_y,
+                                   double root_x,
+                                   double root_y,
+                                   double root_width,
+                                   double root_height);
+
+// The gesture tools' `verify` object, the SAME shape the rule takes:
+// {"success":{text?,selector?,url?}, "failure":{text?,selector?,url?}}. The
+// aliases are exactly ToVerifySpec's (selector -> appear, text -> textAppears,
+// url -> urlContains); no predicate array exists on the wire. An empty object
+// is allowed (it yields no predicates).
+bool ParseCaptchaVerifyOverride(const base::DictValue& verify,
+                                CaptchaMarkerRule* success,
+                                CaptchaMarkerRule* failure,
+                                std::string* error);
+
 // Whether any host of `match` hits `host` and (when path_prefixes is non-
 // empty) `path` starts with one of its prefixes. Empty path_prefixes = any
 // path.

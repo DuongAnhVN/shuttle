@@ -17,6 +17,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/shuttle/captcha_rules.h"
 #include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/web_contents_observer.h"
 
@@ -78,6 +79,15 @@ namespace shuttle {
 // Click mode (reset-captcha-challenge) is the third gesture: one move, press
 // and release on a selector's element centre (no drag, no verdict), with the
 // same mapping and release guarantee as the others.
+//
+// Program mode (run-captcha-gesture / continue-captcha-gesture, ITEM 6) plays a
+// whole trusted-input program: the anchor and root rects are read first, every
+// point is anchor-centre + (x, y) and must fall inside the root + 16 px (a point
+// outside is refused with no input, never clamped), then the steps run through
+// the same Tick schedule with kWait/kRead/kPark actions. `park` leaves the
+// button down and reports "parked" with the numeric read steps; ContinueProgram
+// plays the remaining steps, takes a fresh verify baseline immediately before
+// the resume, releases and runs the ordinary verdict wait.
 
 // One verdict predicate. Values are data (selectors/text/URL substrings reach
 // the page only as JSON string literals):
@@ -173,6 +183,21 @@ struct CaptchaCrawlPlan {
 // sample tool's reply never carries more entries than this.
 inline constexpr int kMaxCaptchaCrawlSamples = 1024;
 
+// One trusted-input program (ITEM 6): the anchor whose rect centre the step
+// coordinates are relative to, the challenge root that bounds every point, and
+// the steps themselves (captcha_rules).
+struct CaptchaGestureProgram {
+  CaptchaGestureProgram();
+  CaptchaGestureProgram(const CaptchaGestureProgram&);
+  CaptchaGestureProgram& operator=(const CaptchaGestureProgram&);
+  CaptchaGestureProgram(CaptchaGestureProgram&&);
+  CaptchaGestureProgram& operator=(CaptchaGestureProgram&&);
+  ~CaptchaGestureProgram();
+  std::string anchor_selector;
+  std::string root_selector;
+  std::vector<CaptchaProgramStep> steps;
+};
+
 struct CaptchaExecResult {
   CaptchaExecResult();
   CaptchaExecResult(const CaptchaExecResult&);
@@ -203,6 +228,17 @@ struct CaptchaExecResult {
   // Crawl mode only: why the crawl parked, "limit" (swept to limitPx) or
   // "stopProportion" (the early stop). Empty for every other result.
   std::string stop_reason;
+  // Program mode only (ITEM 6): the park report, the read steps' numeric
+  // entries (the same shape as read-captcha-elements) and the bounding box of
+  // the gesture points (frame viewport CSS px).
+  bool program_parked = false;
+  int program_last_index = -1;
+  int program_steps = 0;
+  std::vector<base::DictValue> program_reads;
+  double program_box_min_x = 0;
+  double program_box_min_y = 0;
+  double program_box_max_x = 0;
+  double program_box_max_y = 0;
 };
 
 class CaptchaExecutor final : public content::WebContentsObserver {
@@ -264,6 +300,25 @@ class CaptchaExecutor final : public content::WebContentsObserver {
                 base::TimeTicks deadline,
                 base::OnceCallback<void(CaptchaExecResult)> callback);
 
+  // Program mode (ITEM 6): reads the anchor/root rects, refuses
+  // error/outside-root before any input when a point falls outside the root +
+  // 16 px, then plays the steps. A program that ends with `park` answers
+  // outcome "parked" (press still down, program_reads set); a program that ends
+  // with `release` runs the ordinary verdict wait (baseline taken just before
+  // the first press). `deadline` bounds this active stretch.
+  void RunProgram(const CaptchaGestureProgram& program,
+                  const CaptchaVerifySpec& verify,
+                  base::TimeTicks deadline,
+                  base::OnceCallback<void(CaptchaExecResult)> callback);
+
+  // Continues a parked program: plays the remaining steps, takes a FRESH
+  // verify baseline immediately before the resume, then releases (required by
+  // the parser) and runs the verdict wait.
+  void ContinueProgram(const CaptchaGestureProgram& program,
+                       const CaptchaVerifySpec& verify,
+                       base::TimeTicks deadline,
+                       base::OnceCallback<void(CaptchaExecResult)> callback);
+
   // Aborts a run in flight: releases an open press, then answers
   // unconfirmed/cancelled when input was sent, error/cancelled otherwise.
   // No-op once finished. Called before Run() it marks the executor, and the
@@ -273,11 +328,12 @@ class CaptchaExecutor final : public content::WebContentsObserver {
  private:
   // One step of the gesture schedule.
   struct GestureAction {
-    enum class Kind { kMove, kDown, kUp };
+    enum class Kind { kMove, kDown, kUp, kWait, kRead, kPark };
     Kind kind = Kind::kMove;
     double css_x = 0;
     double css_y = 0;
     base::TimeDelta delay;  // pause BEFORE this action is delivered
+    size_t step = 0;        // program step index (kWait/kRead/kPark)
   };
 
   void StartGesture();
@@ -311,6 +367,16 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   // press/release schedule through Tick().
   void StartClick();
   void OnClickTarget(base::Value value);
+  // Program mode (ITEM 6): the frame read, the schedule build and the park
+  // report; the ordinary Tick()/StartVerify() path plays and judges it.
+  void ReadProgramFrame();
+  void OnProgramFrame(base::Value value);
+  void ProgramPark(size_t step_index);
+  void OnProgramRead(size_t step_index,
+                     base::expected<std::vector<CaptchaElementRef>,
+                                    CollectError> result);
+  void FinishProgramEnd();
+  void ScheduleNextAction();
   void PostPendingResult();
 
   void Finish(const std::string& outcome, const std::string& reason,
@@ -369,7 +435,7 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   size_t action_index_ = 0;
 
   // Crawl and click mode state (unused by Run()).
-  enum class Mode { kSlide, kCrawl, kClick };
+  enum class Mode { kSlide, kCrawl, kClick, kProgram };
   Mode mode_ = Mode::kSlide;
   CaptchaCrawlPlan crawl_;
   std::vector<CaptchaCrawlSample> crawl_samples_;
@@ -383,6 +449,16 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   double crawl_crossing_px_ = -1;
   // The reset control's selector (click mode; data only).
   std::string click_selector_;
+  // Program mode state (ITEM 6).
+  CaptchaGestureProgram program_;
+  bool program_parked_ = false;
+  bool program_resume_ = false;
+  int program_last_index_ = -1;
+  std::vector<base::DictValue> program_reads_;
+  double program_box_min_x_ = 0;
+  double program_box_min_y_ = 0;
+  double program_box_max_x_ = 0;
+  double program_box_max_y_ = 0;
 
   // Coordinates of the last delivered event (widget space inputs, kept in
   // frame CSS px so a release lands where the drag stopped).
