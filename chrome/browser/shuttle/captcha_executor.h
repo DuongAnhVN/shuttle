@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/functional/callback.h"
@@ -72,6 +73,10 @@ namespace shuttle {
 // While parked no caller is waiting (the sampling result was already
 // delivered), so a run that ends without a FinishCrawl caller reports nothing:
 // the registry owns the abandoned-press timeout and drives Cancel().
+//
+// Click mode (reset-captcha-challenge) is the third gesture: one move, press
+// and release on a selector's element centre (no drag, no verdict), with the
+// same mapping and release guarantee as the others.
 
 // The rule's verdict conditions (contract §1 `success` / `failure`), flattened.
 // An all-empty spec means "no verify": the run ends unconfirmed/no-verify.
@@ -122,6 +127,13 @@ struct CaptchaCrawlPlan {
   int hold_ms = 150;        // settle after the press, before the origin read
   int step_delay_ms = 20;   // settle after each step, before the piece read
   std::string piece_selector;  // data: reaches the page as a JSON literal
+  // Optional early stop (sample-captcha-trajectory stopProportion), the vendor
+  // flow: -1 sweeps to limit_px; 0..1 parks 15 px past the first sample whose
+  // piece proportionX reaches it. The proportion needs the background box
+  // (frame viewport CSS px); width <= 0 disables the early stop.
+  double stop_proportion = -1;
+  double background_x = 0;
+  double background_width = 0;
 };
 
 // The hard bound of one crawl session: `limit_px / step_px + 1` reads must fit
@@ -139,7 +151,8 @@ struct CaptchaExecResult {
   // "verified" | "rejected" | "stale" | "expired" | "unconfirmed" |
   // "unsupported" | "error" (contract §2; the executor itself emits
   // verified/rejected/stale/unconfirmed/error), plus the internal "parked"
-  // that RunCrawl reports when the press is still held.
+  // that RunCrawl reports when the press is still held and "clicked" that
+  // RunClick reports when the press and release were delivered.
   std::string outcome;
   bool acted = false;     // a mouseDown reached the widget
   bool verified = false;  // true ONLY for outcome "verified"
@@ -155,6 +168,9 @@ struct CaptchaExecResult {
   std::vector<CaptchaCrawlSample> samples;
   double last_px = 0;
   bool parked = false;
+  // Crawl mode only: why the crawl parked, "limit" (swept to limitPx) or
+  // "stopProportion" (the early stop). Empty for every other result.
+  std::string stop_reason;
 };
 
 class CaptchaExecutor final : public content::WebContentsObserver {
@@ -204,6 +220,18 @@ class CaptchaExecutor final : public content::WebContentsObserver {
                    base::TimeTicks deadline,
                    base::OnceCallback<void(CaptchaExecResult)> callback);
 
+  // One trusted click at a selector's element centre
+  // (reset-captcha-challenge): the selector is resolved in the frame (data:
+  // one JSON literal), then a move/press/release lands on the centre with the
+  // same offset/zoom mapping as Run(). NEVER drags and never verifies: the
+  // callback runs once, posted, with outcome "clicked" (acted), or with
+  // error/<reason> from {bad-selector, missing, hidden, offscreen,
+  // execute-failed, cancelled, tab-closed} or stale/deadline-exceeded. A
+  // passed deadline sends no input.
+  void RunClick(std::string_view selector,
+                base::TimeTicks deadline,
+                base::OnceCallback<void(CaptchaExecResult)> callback);
+
   // Aborts a run in flight: releases an open press, then answers
   // unconfirmed/cancelled when input was sent, error/cancelled otherwise.
   // No-op once finished. Called before Run() it marks the executor, and the
@@ -237,12 +265,17 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   // Crawl mode (see the file note): the shared mapping lookup, then press,
   // step + read, park; FinishCrawl builds its swing schedule into actions_ and
   // reuses Tick()/StartVerify().
-  void BeginMapping();  // maps the frame space, then StartGesture/StartCrawl
+  void BeginMapping();  // maps the frame space, then StartMappedGesture()
+  void StartMappedGesture();
   void StartCrawl();
   void CrawlNext();       // send the next step's move (none for the origin)
   void CrawlRead();       // read the piece after the step settles
   void OnCrawlSample(base::Value value);
-  void ParkCrawl();       // deliver the "parked" result, press still down
+  void ParkCrawl(const std::string& stop_reason);  // press still held
+  // Click mode (reset-captcha-challenge): resolve the selector, then the
+  // press/release schedule through Tick().
+  void StartClick();
+  void OnClickTarget(base::Value value);
   void PostPendingResult();
 
   void Finish(const std::string& outcome, const std::string& reason,
@@ -289,8 +322,8 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   std::vector<GestureAction> actions_;
   size_t action_index_ = 0;
 
-  // Crawl mode state (unused by Run()).
-  enum class Mode { kSlide, kCrawl };
+  // Crawl and click mode state (unused by Run()).
+  enum class Mode { kSlide, kCrawl, kClick };
   Mode mode_ = Mode::kSlide;
   CaptchaCrawlPlan crawl_;
   std::vector<CaptchaCrawlSample> crawl_samples_;
@@ -298,6 +331,11 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   double crawl_read_px_ = 0;    // position of the read in flight
   int crawl_step_index_ = 0;    // 0 = origin read, 1.. = stepped reads
   bool crawl_parked_ = false;   // press held, FinishCrawl not called yet
+  // Early stop state (stopProportion): the first px whose proportion reached
+  // the prediction (< 0 = not crossed yet; CrawlStopAfterSample carries it).
+  double crawl_crossing_px_ = -1;
+  // The reset control's selector (click mode; data only).
+  std::string click_selector_;
 
   // Coordinates of the last delivered event (widget space inputs, kept in
   // frame CSS px so a release lands where the drag stopped).

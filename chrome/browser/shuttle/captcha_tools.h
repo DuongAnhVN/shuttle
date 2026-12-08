@@ -56,7 +56,8 @@ inline constexpr char kSampleCaptchaTrajectoryArgs[] = R"json({"type":"object","
   "challengeId":{"type":"string","description":"The opaque ch_<hex> id from a challenge-ready event."},
   "stateRevision":{"type":"integer","minimum":1,"description":"The revision of the fetched Challenge. An older one is answered stale with no input sent; the same freshness recheck as solve-captcha-challenge runs before anything is pressed."},
   "limitPx":{"type":"integer","minimum":1,"maximum":1200,"description":"Last slider displacement to sample, CSS px from the handle centre. Clamped to min(track.width - handle.width, background.width * 0.85); absent: that maximum."},
-  "stepPx":{"type":"integer","minimum":1,"maximum":50,"description":"Sampling step, CSS px (default 3). limitPx/stepPx + 1 reads must stay within 1024 samples per session."}},
+  "stepPx":{"type":"integer","minimum":1,"maximum":50,"description":"Sampling step, CSS px (default 3). limitPx/stepPx + 1 reads must stay within 1024 samples per session."},
+  "stopProportion":{"type":"number","minimum":0,"maximum":1,"description":"Optional early stop (the vendor flow): once a sample's pieceCenter.proportionX reaches this value, sampling continues 15 px past that crossing and then parks instead of sweeping to limitPx. Absent: sweep to limitPx."}},
   "required":["challengeId","stateRevision"],"additionalProperties":false})json";
 
 inline constexpr char kFinishCaptchaCrawlArgs[] = R"json({"type":"object","properties":{
@@ -65,6 +66,15 @@ inline constexpr char kFinishCaptchaCrawlArgs[] = R"json({"type":"object","prope
   "verifyTimeoutMs":{"type":"integer","minimum":0,"maximum":20000,"description":"Verdict wait after the release (default 6000)."},
   "deadlineMs":{"type":"integer","minimum":500,"maximum":15000,"description":"Hard stop for the finish gesture and verdict (default 15000)."}},
   "required":["challengeId"],"additionalProperties":false})json";
+
+// reset-captcha-challenge: the vendor's first step, a click on the widget's
+// reset control before the capture, then a bounded wait for the picture to
+// change (the detector recollects; nothing is dragged).
+inline constexpr char kResetCaptchaChallengeArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge whose widget holds the reset control."},
+  "selector":{"type":"string","minLength":1,"maxLength":512,"description":"CSS selector of the reset control, e.g. \"#NEW_CAPTCHA svg[viewBox='0 0 16 16']\". Data like every rule selector (no control characters; reaches the page only as a JSON string literal inside querySelector in try/catch); clicked at its element centre through the trusted input path."},
+  "waitMs":{"type":"integer","minimum":500,"maximum":15000,"description":"How long to wait for the stored background image bytes to change after the click (default 8000). The detector recollects on its own; nothing is collected by this tool."}},
+  "required":["challengeId","selector"],"additionalProperties":false})json";
 
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
@@ -94,6 +104,9 @@ void SampleCaptchaTrajectoryTool(const ToolContext& context,
 void FinishCaptchaCrawlTool(const ToolContext& context,
                             const base::DictValue& args,
                             ToolCallback callback);
+void ResetCaptchaChallengeTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);

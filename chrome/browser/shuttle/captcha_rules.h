@@ -255,6 +255,25 @@ std::optional<CaptchaCrawlMath> BuildCrawlPlan(double background_width,
 // A degenerate box (size <= 0 or non-finite) reports 0 instead of NaN/inf.
 double CrawlProportion(double center, double box_origin, double box_size);
 
+// The reset control's selector (reset-captcha-challenge): the same data rules
+// as rule selectors (non-empty, no control characters, no NUL; it reaches the
+// page only as a JSON string literal inside querySelector in try/catch) with
+// its own length bound, because vendor reset paths are long.
+inline constexpr size_t kMaxCaptchaActionSelectorLen = 512;
+bool IsValidCaptchaActionSelector(std::string_view selector);
+
+// sample-captcha-trajectory's optional early stop (the vendor flow): once a
+// sample's piece proportionX reaches `stop_proportion`, keep sampling until
+// the slider is kCaptchaCrawlOvershootPx past that crossing, then park.
+// `crossing_px` is the state carried across samples (< 0 = not crossed yet);
+// the function updates it and returns true when the crawl should park.
+// A negative/non-finite stop_proportion disables the stop (false, unchanged).
+inline constexpr double kCaptchaCrawlOvershootPx = 15.0;
+bool CrawlStopAfterSample(double stop_proportion,
+                          double proportion_x,
+                          double px,
+                          double* crossing_px);
+
 }  // namespace shuttle
 
 #endif  // CHROME_BROWSER_SHUTTLE_CAPTCHA_RULES_H_

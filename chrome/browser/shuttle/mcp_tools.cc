@@ -1758,16 +1758,19 @@ constexpr Tool kTools[] = {
      captcha_tools::kSolveCaptchaArgs, &captcha_tools::SolveCaptchaChallengeTool},
     {"sample-captcha-trajectory",
      "Press a puzzle-slide handle and SAMPLE its trajectory without releasing "
-     "{challengeId, stateRevision, limitPx?, stepPx?}. Runs the same freshness "
-     "recheck as solve-captcha-challenge (stale answers with no input sent), "
-     "stamps mousedown at the handle centre, settles ~150 ms, then moves in "
-     "stepPx (default 3) increments up to limitPx (default min(track travel, "
-     "0.85 * background width)), waiting ~20 ms per step, and after each step "
-     "reads the piece: {challengeId, pressed:true, samples:[{px, "
-     "pieceCenter:{proportionX, proportionY} (piece centre relative to the "
-     "background box, 1e-4), rotationDeg}], lastPx, limitPx}. The button stays "
-     "DOWN: finish-captcha-crawl releases it. One session at a time (busy); an "
-     "abandoned press is released after 30 s. The tab stays locked meanwhile.",
+     "{challengeId, stateRevision, limitPx?, stepPx?, stopProportion?}. Runs "
+     "the same freshness recheck as solve-captcha-challenge (stale answers "
+     "with no input sent), stamps mousedown at the handle centre, settles "
+     "~150 ms, then moves in stepPx (default 3) increments up to limitPx "
+     "(default min(track travel, 0.85 * background width)), waiting ~20 ms per "
+     "step, and after each step reads the piece: {challengeId, pressed:true, "
+     "samples:[{px, pieceCenter:{proportionX, proportionY} (piece centre "
+     "relative to the background box, 1e-4), rotationDeg}], lastPx, limitPx, "
+     "stoppedBy: \"limit\"|\"stopProportion\"}. With stopProportion the sweep "
+     "stops 15 px past the first sample whose proportionX reaches it (the "
+     "vendor flow). The button stays DOWN: finish-captcha-crawl releases it. "
+     "One session at a time (busy); an abandoned press is released after 30 s. "
+     "The tab stays locked meanwhile.",
      captcha_tools::kSampleCaptchaTrajectoryArgs,
      &captcha_tools::SampleCaptchaTrajectoryTool},
     {"finish-captcha-crawl",
@@ -1781,6 +1784,20 @@ constexpr Tool kTools[] = {
      "crawl of that challenge.",
      captcha_tools::kFinishCaptchaCrawlArgs,
      &captcha_tools::FinishCaptchaCrawlTool},
+     {"reset-captcha-challenge",
+     "Click a puzzle-slide widget's reset control, then wait for the picture "
+     "to change {challengeId, selector, waitMs?}. The selector is the reset "
+     "control's CSS (data only, e.g. #NEW_CAPTCHA svg[viewBox='0 0 16 16']); "
+     "it is clicked at its element centre through the trusted input path "
+     "(never dragged). Then polls the challenge's stored background image "
+     "bytes for up to waitMs (default 8000, 500..15000) while the detector "
+     "recollects on its own: {challengeId, clicked:true, changed:true|false, "
+     "waitedMs}. changed:true also when the challenge retired during the wait "
+     "(the widget re-mounted). No events, no capture, no status change. "
+     "Refuses challenge-not-found/challenge-gone/busy (a live solve or crawl "
+     "is never stolen).",
+     captcha_tools::kResetCaptchaChallengeArgs,
+     &captcha_tools::ResetCaptchaChallengeTool},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "

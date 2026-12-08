@@ -54,6 +54,20 @@ bool IsValidSelector(std::string_view selector) {
   return true;
 }
 
+// The same data rules for the action selectors (reset-captcha-challenge), with
+// their own, larger length bound.
+bool IsValidActionSelector(std::string_view selector, size_t max_len) {
+  if (selector.empty() || selector.size() > max_len) {
+    return false;
+  }
+  for (char c : selector) {
+    if ((unsigned char)c < 0x20 || (unsigned char)c == 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // A text marker (success/failure text): length bound, no NUL; other control
 // characters are meaningless for matching but harmless as data.
 bool IsValidText(std::string_view text, size_t max_len) {
@@ -734,6 +748,25 @@ double CrawlProportion(double center, double box_origin, double box_size) {
     return 0.0;
   }
   return std::round((center - box_origin) / box_size * 1e4) / 1e4;
+}
+
+bool IsValidCaptchaActionSelector(std::string_view selector) {
+  return IsValidActionSelector(selector, kMaxCaptchaActionSelectorLen);
+}
+
+bool CrawlStopAfterSample(double stop_proportion,
+                          double proportion_x,
+                          double px,
+                          double* crossing_px) {
+  if (!crossing_px || !std::isfinite(stop_proportion) ||
+      stop_proportion < 0.0 || !std::isfinite(proportion_x) ||
+      !std::isfinite(px)) {
+    return false;  // no early stop configured (or unusable input)
+  }
+  if (*crossing_px < 0.0 && proportion_x >= stop_proportion) {
+    *crossing_px = px;  // the crossing sample is kept; the stop follows later
+  }
+  return *crossing_px >= 0.0 && px >= *crossing_px + kCaptchaCrawlOvershootPx;
 }
 
 }  // namespace shuttle

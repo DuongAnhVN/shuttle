@@ -364,6 +364,65 @@ TEST(CaptchaRulesCrawlTest, ProportionsAreRoundedToWirePrecision) {
   EXPECT_DOUBLE_EQ(CrawlProportion(std::nan(""), 20.0, 100.0), 0.0);
 }
 
+// --- CrawlStopAfterSample (stopProportion) -------------------------------------------
+
+TEST(CaptchaRulesCrawlStopTest, StopsFifteenPxPastTheFirstCrossing) {
+  // The vendor flow: the predicted proportion 0.5 is reached at px 135
+  // (proportion = px / 270 here), sampling continues to px 150 and parks:
+  // 51 samples at step 3, the count measured live (79 without the stop).
+  double crossing = -1;
+  double stopped_at = -1;
+  int count = 0;
+  for (double px = 0; px <= 230; px += 3) {
+    ++count;
+    if (CrawlStopAfterSample(0.5, px / 270.0, px, &crossing)) {
+      stopped_at = px;
+      break;
+    }
+  }
+  EXPECT_DOUBLE_EQ(crossing, 135.0);
+  EXPECT_DOUBLE_EQ(stopped_at, 150.0);
+  EXPECT_EQ(count, 51);
+}
+
+TEST(CaptchaRulesCrawlStopTest, FirstCrossingWinsAndDisabledStopNeverFires) {
+  // A dip back below the prediction after the crossing must not move it.
+  double crossing = -1;
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, 0.9, 9.0, &crossing));
+  EXPECT_DOUBLE_EQ(crossing, 9.0);
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, 0.1, 18.0, &crossing));
+  EXPECT_DOUBLE_EQ(crossing, 9.0);
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, 0.8, 21.0, &crossing));
+  EXPECT_TRUE(CrawlStopAfterSample(0.5, 0.8, 24.0, &crossing));
+  // Absent/disabled stop (negative), non-finite input and a null state: false.
+  double never = -1;
+  EXPECT_FALSE(CrawlStopAfterSample(-1.0, 1.0, 300.0, &never));
+  EXPECT_DOUBLE_EQ(never, -1.0);
+  EXPECT_FALSE(CrawlStopAfterSample(std::nan(""), 1.0, 300.0, &never));
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, std::nan(""), 300.0, &never));
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, 1.0, 300.0, nullptr));
+  // The crossing sample itself never stops (the overshoot starts from it).
+  double fresh = -1;
+  EXPECT_FALSE(CrawlStopAfterSample(0.5, 0.5, 135.0, &fresh));
+  EXPECT_DOUBLE_EQ(fresh, 135.0);
+}
+
+// --- IsValidCaptchaActionSelector (reset-captcha-challenge) --------------------------
+
+TEST(CaptchaRulesResetSelectorTest, VendorSelectorAndBounds) {
+  // The vendor's own reset path.
+  EXPECT_TRUE(IsValidCaptchaActionSelector(
+      "#NEW_CAPTCHA svg[viewBox='0 0 16 16']"));
+  EXPECT_TRUE(IsValidCaptchaActionSelector("button.reset"));
+  // Empty, over the 512-char bound, control characters and NUL are refused.
+  EXPECT_FALSE(IsValidCaptchaActionSelector(""));
+  EXPECT_TRUE(IsValidCaptchaActionSelector(std::string(512, 'a')));
+  EXPECT_FALSE(IsValidCaptchaActionSelector(std::string(513, 'a')));
+  EXPECT_FALSE(IsValidCaptchaActionSelector("svg\n.reset"));
+  EXPECT_FALSE(IsValidCaptchaActionSelector(std::string("a\0b", 3)));
+  EXPECT_FALSE(IsValidCaptchaActionSelector("svg\t.reset"));
+}
+
 // --- IsCaptchaControlRole ------------------------------------------------------------
 
 TEST(CaptchaRulesRoleTest, ControlRolesAreHandleAndTrack) {

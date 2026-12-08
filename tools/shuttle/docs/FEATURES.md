@@ -190,10 +190,18 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   browser presses the handle with trusted input, steps `stepPx` (default 3) up to `limitPx` (default and cap
   `min(track.width - handle.width, 0.85 * background.width)`), reads the piece after every step (centre relative to
   the captured background box at 1e-4, plus the piece's inline `rotate()`), and answers the trajectory with the
-  button still down (tab locked). The solver's `pixelsFromSliderOrigin` then goes to `finish-captcha-crawl`, which
-  swings twice around it with a shrinking amplitude, overshoots 3 px back to it, pauses 0.9-1.6 s, releases at it and
-  verifies exactly like a solve. One session browser-wide, at most 1024 samples, and an abandoned press is released
-  after 30 s.
+  button still down (tab locked). With the optional `stopProportion` the sweep is the vendor's: 15 px past the first
+  sample whose `proportionX` reaches the prediction (51 samples instead of 79 on the live widget) instead of to
+  `limitPx`; the reply says which in `stoppedBy`. The solver's `pixelsFromSliderOrigin` then goes to
+  `finish-captcha-crawl`, which swings twice around it with a shrinking amplitude, overshoots 3 px back to it, pauses
+  0.9-1.6 s, releases at it and verifies exactly like a solve. One session browser-wide, at most 1024 samples, and an
+  abandoned press is released after 30 s.
+- **Reset (`reset-captcha-challenge`):** the vendor's other measured step - click the widget's reset control and wait
+  for the picture to change **before** capturing, otherwise the solve runs against the previous challenge. The
+  browser resolves the reset control's data selector in the challenge's frame, clicks its centre through the same
+  trusted-input path (move/press/release, never a drag) and then polls the stored background bytes for up to 8 s
+  (0.5-15 s) while the detector recollects on its own; it answers `{challengeId, clicked, changed, waitedMs}` and
+  never emits events, changes status or starts a collection. A live solve/crawl/capture is never stolen (`busy`).
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

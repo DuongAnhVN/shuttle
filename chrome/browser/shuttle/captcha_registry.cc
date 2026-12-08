@@ -47,6 +47,14 @@ constexpr int kMaxCrawlLimitPx = 1200;
 constexpr int kMaxCrawlStepPx = 50;
 constexpr int kCrawlSafetyMs = 30000;
 
+// reset-captcha-challenge: the wait bounds, its poll cadence and the click's
+// own hard stop (a click is a ~100 ms gesture; 5 s is generous).
+constexpr int kDefaultResetWaitMs = 8000;
+constexpr int kMinResetWaitMs = 500;
+constexpr int kMaxResetWaitMs = 15000;
+constexpr int kResetPollMs = 200;
+constexpr int kResetClickCapMs = 5000;
+
 bool IsBusyState(const std::string& state) {
   return state == "solving" || state == "executing" ||
          state == "verifying";
@@ -851,6 +859,7 @@ void CaptchaRegistry::ClearCrawl(Challenge* challenge) {
   challenge->crawl_samples.clear();
   challenge->crawl_last_px = 0;
   challenge->crawl_limit_px = 0;
+  challenge->crawl_stop_reason.clear();
 }
 
 void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
@@ -860,6 +869,16 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
   const std::optional<int> revision = args.FindInt("stateRevision");
   const std::optional<int> limit_given = args.FindInt("limitPx");
   const std::optional<int> step_given = args.FindInt("stepPx");
+  double stop_proportion = -1.0;
+  if (args.Find("stopProportion")) {
+    if (!GetDouble(args, "stopProportion", &stop_proportion) ||
+        !std::isfinite(stop_proportion) || stop_proportion < 0.0 ||
+        stop_proportion > 1.0) {
+      std::move(callback).Run(
+          ToolResult::Error("stopProportion must be a number in 0..1"));
+      return;
+    }
+  }
   if (!id || id->empty() || !revision) {
     std::move(callback).Run(ToolResult::Error(
         "sample-captcha-trajectory needs {challengeId, stateRevision}"));
@@ -962,13 +981,14 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
                    base::BindOnce(&CaptchaRegistry::OnCrawlRechecked,
                                   weak_factory_.GetWeakPtr(),
                                   challenge->weak_factory.GetWeakPtr(), attempt,
-                                  *plan),
+                                  *plan, stop_proportion),
                    /*diagnostic=*/false);
 }
 
 void CaptchaRegistry::OnCrawlRechecked(base::WeakPtr<Challenge> challenge,
                                        uint64_t attempt,
                                        const CaptchaCrawlMath& plan,
+                                       double stop_proportion,
                                        RecheckResult rechecked) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   Challenge* ch = challenge.get();
@@ -1019,6 +1039,14 @@ void CaptchaRegistry::OnCrawlRechecked(base::WeakPtr<Challenge> challenge,
   crawl.hold_ms = kCrawlHoldMs;
   crawl.step_delay_ms = kCrawlStepDelayMs;
   crawl.piece_selector = ch->rule.binding.piece;
+  crawl.stop_proportion = stop_proportion;
+  // The background box the early stop compares against (the same capture the
+  // reply's proportions come from).
+  const auto bg = ch->collected->geometry.find("background");
+  if (bg != ch->collected->geometry.end()) {
+    crawl.background_x = bg->second.x;
+    crawl.background_width = bg->second.width;
+  }
   ch->state = "executing";
   ch->crawl_sampling = true;
   ch->crawl_limit_px = plan.limit_px;
@@ -1056,6 +1084,7 @@ void CaptchaRegistry::OnCrawlStarted(base::WeakPtr<Challenge> challenge,
   ch->crawl_parked = true;
   ch->crawl_samples = std::move(result.samples);
   ch->crawl_last_px = result.last_px;
+  ch->crawl_stop_reason = result.stop_reason;
   // The sampling attempt's deadline no longer applies: the press stays down
   // until finish-captcha-crawl or the safety release below.
   ch->solve_watchdog.Stop();
@@ -1113,6 +1142,11 @@ void CaptchaRegistry::OnCrawlStarted(base::WeakPtr<Challenge> challenge,
   value.Set("samples", std::move(samples));
   value.Set("lastPx", ch->crawl_last_px);
   value.Set("limitPx", ch->crawl_limit_px);
+  // Why sampling stopped: "limit" (swept to limitPx) or "stopProportion"
+  // (the early stop). The documented keys above keep their meaning.
+  value.Set("stoppedBy", ch->crawl_stop_reason.empty()
+                             ? "limit"
+                             : ch->crawl_stop_reason);
   std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
 }
 
@@ -1195,6 +1229,163 @@ void CaptchaRegistry::FinishCaptchaCrawl(const base::DictValue& args,
       ch->solve_started + base::Milliseconds(deadline_ms),
       base::BindOnce(&CaptchaRegistry::OnSolved, weak_factory_.GetWeakPtr(),
                      ch->weak_factory.GetWeakPtr(), attempt));
+}
+
+// --- Reset (reset-captcha-challenge) -------------------------------------------
+
+struct CaptchaRegistry::ResetWait {
+  std::string id;              // the challenge the click was aimed at
+  std::string background_b64;  // encoded background bytes at click time
+  std::string digest;          // internal digest fallback (never returned)
+  base::WeakPtr<Challenge> challenge;
+  base::TimeTicks started;
+  base::TimeTicks deadline;
+  ToolCallback callback;
+};
+
+void CaptchaRegistry::ResetChallenge(const base::DictValue& args,
+                                     ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  const std::string* selector = args.FindString("selector");
+  if (!id || id->empty()) {
+    std::move(callback).Run(
+        ToolResult::Error("reset-captcha-challenge needs {challengeId, "
+                          "selector}"));
+    return;
+  }
+  if (!selector || !IsValidCaptchaActionSelector(*selector)) {
+    std::move(callback).Run(ToolResult::Error(
+        "selector must be 1..512 characters of selector data (no control "
+        "characters)"));
+    return;
+  }
+  const int wait_ms =
+      std::clamp(args.FindInt("waitMs").value_or(kDefaultResetWaitMs),
+                 kMinResetWaitMs, kMaxResetWaitMs);
+  auto it = challenges_.find(*id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(
+        ToolResult::Error("challenge-not-found: " + *id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + *id));
+    return;
+  }
+  // Never steal a session: a solve, a crawl (sampling, parked or finishing) or
+  // a capture in flight owns the input (and the tab lock) of this tab.
+  if (IsBusyState(challenge->state) || challenge->collect_in_flight ||
+      !LockStatusOf(challenge->contents).empty() ||
+      diagnostics_in_flight_ > 0) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  if (!challenge->collected) {
+    std::move(callback).Run(ToolResult::Error("capture-unavailable"));
+    return;
+  }
+  content::RenderFrameHost* frame =
+      FindFrame(challenge->contents, challenge->frame_key);
+  if (!frame) {
+    std::move(callback).Run(ToolResult::Error("frame-gone"));
+    return;
+  }
+  // Baseline before the click: the stored background's encoded bytes (the same
+  // bytes the recheck compares). The digest is the fallback when the role has
+  // no encoded image.
+  auto wait = std::make_shared<ResetWait>();
+  wait->id = challenge->id;
+  const auto background = challenge->collected->images.find("background");
+  if (background != challenge->collected->images.end()) {
+    wait->background_b64 = background->second.b64;
+  }
+  wait->digest = challenge->digest;
+  wait->challenge = challenge->weak_factory.GetWeakPtr();
+  wait->callback = std::move(callback);
+  // The click runs in its own executor (never the challenge's solve/crawl
+  // slot, which a concurrent solve could overwrite); the callback owns it and
+  // retires it on the next task.
+  auto executor =
+      std::make_unique<CaptchaExecutor>(challenge->contents, frame);
+  CaptchaExecutor* click = executor.get();
+  click->RunClick(
+      *selector,
+      base::TimeTicks::Now() + base::Milliseconds(kResetClickCapMs),
+      base::BindOnce(&CaptchaRegistry::OnResetClicked,
+                     weak_factory_.GetWeakPtr(), std::move(executor),
+                     std::move(wait), wait_ms));
+}
+
+void CaptchaRegistry::OnResetClicked(std::unique_ptr<CaptchaExecutor> executor,
+                                     std::shared_ptr<ResetWait> wait,
+                                     int wait_ms,
+                                     CaptchaExecResult result) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // Never destroy an executor from inside its own callback.
+  RetireExecutor(&executor);
+  if (!wait || !wait->callback) {
+    return;  // the caller went away
+  }
+  if (result.outcome != "clicked") {
+    ToolCallback callback = std::move(wait->callback);
+    wait->callback = ToolCallback();
+    std::string reason =
+        result.reason.empty() ? result.outcome : result.reason;
+    std::move(callback).Run(ToolResult::Error(
+        result.detail.empty()
+            ? base::StrCat({"click-failed: ", reason})
+            : base::StrCat({"click-failed: ", reason, " (", result.detail,
+                            ")"})));
+    return;
+  }
+  const base::TimeTicks now = base::TimeTicks::Now();
+  wait->started = now;
+  wait->deadline = now + base::Milliseconds(wait_ms);
+  PollResetWait(wait);  // the bytes may already differ (fast recollect)
+}
+
+void CaptchaRegistry::PollResetWait(std::shared_ptr<ResetWait> wait) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!wait || !wait->callback) {
+    return;
+  }
+  const base::TimeTicks now = base::TimeTicks::Now();
+  Challenge* ch = wait->challenge.get();
+  bool changed = false;
+  // A challenge that retired (or went gone) during the wait no longer
+  // describes the live widget: its capture is stale by definition.
+  if (!ch || !IsLiveState(ch->state)) {
+    changed = true;
+  } else if (ch->collected) {
+    const auto background = ch->collected->images.find("background");
+    const std::string* current =
+        background != ch->collected->images.end() ? &background->second.b64
+                                                  : nullptr;
+    if (!wait->background_b64.empty() && current && !current->empty()) {
+      changed = *current != wait->background_b64;
+    } else {
+      changed = ch->digest != wait->digest;
+    }
+  }
+  if (!changed && now < wait->deadline) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&CaptchaRegistry::PollResetWait,
+                       weak_factory_.GetWeakPtr(), wait),
+        base::Milliseconds(kResetPollMs));
+    return;
+  }
+  ToolCallback callback = std::move(wait->callback);
+  wait->callback = ToolCallback();
+  base::DictValue value;
+  value.Set("challengeId", wait->id);
+  value.Set("clicked", true);
+  value.Set("changed", changed);
+  value.Set("waitedMs",
+            static_cast<int>((now - wait->started).InMilliseconds()));
+  std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
 }
 
 void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,

@@ -167,6 +167,11 @@ class CaptchaRegistry {
   // current position) with a short human-like swing, then verifies and answers
   // the same Outcome as SolveChallenge. "no-session" without a parked crawl.
   void FinishCaptchaCrawl(const base::DictValue& args, ToolCallback callback);
+  // reset-captcha-challenge: one trusted click on a reset control (CSS
+  // selector, data only), then a bounded wait for the stored background bytes
+  // to change (the detector recollects on its own). Never drags, never emits
+  // events, never starts a collection. Refuses gone/busy challenges.
+  void ResetChallenge(const base::DictValue& args, ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -221,6 +226,7 @@ class CaptchaRegistry {
     std::vector<CaptchaCrawlSample> crawl_samples;
     double crawl_last_px = 0;
     double crawl_limit_px = 0;
+    std::string crawl_stop_reason;  // "limit" | "stopProportion"
     // 30 s safety release of a parked press whose finish call never came.
     base::OneShotTimer crawl_safety;
 
@@ -260,6 +266,16 @@ class CaptchaRegistry {
   // Drops the crawl bookkeeping of `challenge` (timer stopped, flags and
   // samples cleared). Never releases the press: Cancel()/Finish() do that.
   void ClearCrawl(Challenge* challenge);
+
+  // --- Reset (reset-captcha-challenge) ---------------------------------------
+  // One reset's post-click wait: the baseline bytes of the stored capture and
+  // the caller to answer once they change (or the wait runs out).
+  struct ResetWait;
+  void OnResetClicked(std::unique_ptr<CaptchaExecutor> executor,
+                      std::shared_ptr<ResetWait> wait,
+                      int wait_ms,
+                      CaptchaExecResult result);
+  void PollResetWait(std::shared_ptr<ResetWait> wait);
 
   Challenge* FindLiveChallenge(content::WebContents* contents,
                                const std::string& frame_key,

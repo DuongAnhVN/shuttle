@@ -284,21 +284,25 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   failure/success markers. Returns the `Outcome` (`verified|rejected|stale|expired|unconfirmed|unsupported|error`,
   `acted`, `verified`, `reason`, `timings`, `detail`). The mouse button is always released (finish, cancel, deadline,
   frame or tab death).
-- **`sample-captcha-trajectory {challengeId, stateRevision, limitPx?, stepPx?}`**: the measured flow for widgets whose
-  piece does not move linearly with the handle (Shopee: 80 px of slider turned a 48×48 piece at
+- **`sample-captcha-trajectory {challengeId, stateRevision, limitPx?, stepPx?, stopProportion?}`**: the measured flow
+  for widgets whose piece does not move linearly with the handle (Shopee: 80 px of slider turned a 48×48 piece at
   `translateX 0` into 60×60 at `translateX 81.5`), so no single proportion can land it. Validation and the freshness
   recheck are the solve's (an older revision or a changed capture answers `stale` with **no input sent**); then the
   browser presses the handle centre with trusted input, settles ~150 ms, moves in `stepPx` increments (default 3,
   1..50) up to `limitPx` (default and cap `min(track.width − handle.width, 0.85·background.width)`, 1..1200), waits
   ~20 ms per step and reads the piece after every step: `{challengeId, pressed:true, samples:[{px,
-  pieceCenter:{proportionX, proportionY}, rotationDeg}], lastPx, limitPx}` (proportions relative to the captured
-  background box, rounded to 1e-4; `rotationDeg` is the piece's inline `rotate()`, else 0). One session is bounded to
-  1024 samples (`limitPx/stepPx + 1`), so a 1 px step over the full track is one session, not a runaway. The button
-  stays **down** — the tab stays locked — and `finish-captcha-crawl` releases it. One session browser-wide (a second
-  call answers `busy`); an abandoned press is released after 30 s (outcome `error`, reason `crawl-timeout`). A failed
-  per-step read releases at once (`sample-failed`); a plan that would need more than 1024 samples is refused before
-  any input (`bad-plan`). The event ring keeps its four types: the sampling start is a `solve-started` with
-  `reason:"crawl"`, and the finish (or its timeout/cancel) produces the usual `solve-finished` with the verdict.
+  pieceCenter:{proportionX, proportionY}, rotationDeg}], lastPx, limitPx, stoppedBy:"limit"|"stopProportion"}`
+  (proportions relative to the captured background box, rounded to 1e-4; `rotationDeg` is the piece's inline
+  `rotate()`, else 0). With `stopProportion` (0..1) the sweep is the vendor's: once a sample's `proportionX` reaches
+  the prediction, sampling continues 15 px past that first crossing and then parks (`stoppedBy:"stopProportion"`; 51
+  samples instead of 79 on the live widget), instead of sweeping to `limitPx` (`stoppedBy:"limit"`). One session is
+  bounded to 1024 samples (`limitPx/stepPx + 1`), so a 1 px step over the full track is one session, not a runaway.
+  The button stays **down** — the tab stays locked — and `finish-captcha-crawl` releases it. One session browser-wide
+  (a second call answers `busy`); an abandoned press is released after 30 s (outcome `error`, reason
+  `crawl-timeout`). A failed per-step read releases at once (`sample-failed`); a plan that would need more than 1024
+  samples is refused before any input (`bad-plan`). The event ring keeps its four types: the sampling start is a
+  `solve-started` with `reason:"crawl"`, and the finish (or its timeout/cancel) produces the usual `solve-finished`
+  with the verdict.
 - **`finish-captcha-crawl {challengeId, targetPx?, verifyTimeoutMs? (default 6000), deadlineMs? (default 15000)}`**:
   requires a parked crawl of that challenge, else `no-session`. `targetPx` (the solver's `pixelsFromSliderOrigin`) is
   clamped to `[0, limitPx]`; absent, the release happens where the sampling stopped. Gesture: two swing passes around
@@ -306,6 +310,20 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   then the release at the target — then the same verdict wait as `solve-captcha-challenge` and the same `Outcome`
   (failure checked before success). `timings.totalMs` covers this call; `timings.executeMs` covers press→release, i.e.
   the whole held gesture including the sampling, which is the truthful timing. The session is cleared either way.
+- **`reset-captcha-challenge {challengeId, selector, waitMs? (default 8000, 500..15000)}`**: the vendor's first step —
+  click the widget's reset control, wait for the picture to change, then capture. `selector` is the reset control's
+  CSS (data, like every rule selector: 1..512 chars, no control characters; it reaches the page only as a JSON string
+  literal inside `querySelector` in `try/catch`; the vendor uses `#NEW_CAPTCHA svg[viewBox='0 0 16 16']`). The
+  challenge's frame is resolved like the other tools; a gone challenge answers `challenge-not-found: <id>` or
+  `challenge-gone: <id>`, and a live solve/crawl/capture (or a tab lock, or a running diagnostic) answers `busy` — a
+  session is never stolen.
+  The element centre is clicked through the same trusted-input path as the drag (offset/zoom mapping, move → press →
+  release 60 ms later, **never** a drag; the button is always released). `missing`/`hidden`/`offscreen` controls send
+  no input and answer `click-failed: <slug>`. Then the stored background image bytes are polled for up to `waitMs`
+  while the **detector** recollects on its own (500 ms/2 s cadence): `{challengeId, clicked:true, changed:true|false,
+  waitedMs}`. `changed:true` also when the challenge retired during the wait (the widget re-mounted, so the old capture
+  is stale by definition). No events, no status/revision change, no collection is started by this tool, and no image,
+  hash, selector or URL is returned.
 - **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl included), answers the running
   solve `error/cancelled`, unlocks the tab: `{ok:true, state}`.
 - **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual

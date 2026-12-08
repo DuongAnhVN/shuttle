@@ -87,6 +87,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "chrome/browser/shuttle/captcha_rules.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/host_zoom_map.h"
 #include "content/public/browser/render_frame_host.h"
@@ -122,6 +123,10 @@ constexpr base::TimeDelta kMaxCrawlTime = base::Seconds(30);
 constexpr double kMaxCrawlLimitPx = 1200.0;
 constexpr double kMaxCrawlStepPx = 50.0;
 constexpr int kMaxCrawlDelayMs = 500;
+
+// Click mode (reset-captcha-challenge): a real click holds the button for a
+// few dozen milliseconds; the release never moves.
+constexpr base::TimeDelta kClickHoldMs = base::Milliseconds(60);
 
 // The same isolated world the collector reads the page from:
 // content::ISOLATED_WORLD_ID_CONTENT_END (= 1), justified in detail in
@@ -287,6 +292,26 @@ std::string BuildCrawlSampleScript(std::string_view piece_selector) {
 })())JS";
 }
 
+// The reset control's centre (reset-captcha-challenge), read before the click
+// so the press lands where the element is NOW (the widget may have re-laid
+// itself out since capture). The selector is data, exactly like the crawl's.
+std::string BuildClickTargetScript(std::string_view selector) {
+  return "(() => { /*captcha-reset-target*/\n  const SEL = " +
+         JsonQuote(selector) + R"JS(;
+  let el = null;
+  try { el = document.querySelector(SEL); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!el) return { ok: false, error: 'missing' };
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 0) || !(r.height > 0)) return { ok: false, error: 'hidden' };
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+    return { ok: false, error: 'offscreen' };
+  }
+  return { ok: true, x, y, w: r.width, h: r.height };
+})())JS";
+}
+
 }  // namespace
 
 CaptchaVerifySpec::CaptchaVerifySpec() = default;
@@ -430,11 +455,7 @@ void CaptchaExecutor::BeginMapping() {
 
   if (depth == 0) {
     offset_ready_ = true;
-    if (mode_ == Mode::kCrawl) {
-      StartCrawl();
-    } else {
-      StartGesture();
-    }
+    StartMappedGesture();
     return;
   }
   frame_->ExecuteJavaScriptInIsolatedWorld(
@@ -444,6 +465,20 @@ void CaptchaExecutor::BeginMapping() {
                          weak_factory_.GetWeakPtr()),
           base::Value()),
       kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::StartMappedGesture() {
+  switch (mode_) {
+    case Mode::kCrawl:
+      StartCrawl();
+      break;
+    case Mode::kClick:
+      StartClick();
+      break;
+    case Mode::kSlide:
+      StartGesture();
+      break;
+  }
 }
 
 void CaptchaExecutor::OnFrameOffset(base::Value value) {
@@ -470,11 +505,7 @@ void CaptchaExecutor::OnFrameOffset(base::Value value) {
   offset_x_ = *x;
   offset_y_ = *y;
   offset_ready_ = true;
-  if (mode_ == Mode::kCrawl) {
-    StartCrawl();
-  } else {
-    StartGesture();
-  }
+  StartMappedGesture();
 }
 
 void CaptchaExecutor::RunCrawl(
@@ -536,6 +567,12 @@ void CaptchaExecutor::RunCrawl(
     Finish("error", "bad-plan", "no piece selector to sample");
     return;
   }
+  if (crawl_.stop_proportion >= 0.0 &&
+      (!std::isfinite(crawl_.stop_proportion) ||
+       crawl_.stop_proportion > 1.0)) {
+    Finish("error", "bad-plan", "stop_proportion is outside 0..1");
+    return;
+  }
   // Fail fast instead of walking into the sample bound: limit/step + 1 reads
   // (the origin counts) must fit the catalog of one session.
   const double planned_samples =
@@ -567,6 +604,7 @@ void CaptchaExecutor::StartCrawl() {
   crawl_px_ = 0;
   crawl_step_index_ = 0;
   crawl_samples_.clear();
+  crawl_crossing_px_ = -1;
   // The same two events Run() opens with (a move onto the handle, then the
   // press), so the pointer never jumps; only one origin read follows the
   // settle.
@@ -672,8 +710,21 @@ void CaptchaExecutor::OnCrawlSample(base::Value value) {
   sample.rotation_deg =
       (rotation && std::isfinite(*rotation)) ? *rotation : 0.0;
   crawl_samples_.push_back(sample);
-  if (crawl_read_px_ + 1e-9 >= crawl_.limit_px) {
-    ParkCrawl();
+  // Early stop (sample-captcha-trajectory stopProportion): once the piece's
+  // proportionX reaches the prediction, keep going kCaptchaCrawlOvershootPx
+  // past the first crossing and park. The limit still wins when it is reached
+  // first. `crawl_crossing_px_` carries the crossing state across the samples.
+  bool overshot = false;
+  if (crawl_.stop_proportion >= 0.0 && crawl_.background_width > 0.0) {
+    overshot = CrawlStopAfterSample(
+        crawl_.stop_proportion,
+        CrawlProportion(sample.center_x, crawl_.background_x,
+                        crawl_.background_width),
+        sample.px, &crawl_crossing_px_);
+  }
+  const bool at_limit = crawl_read_px_ + 1e-9 >= crawl_.limit_px;
+  if (at_limit || overshot) {
+    ParkCrawl(at_limit ? "limit" : "stopProportion");
     return;
   }
   ++crawl_step_index_;
@@ -681,7 +732,7 @@ void CaptchaExecutor::OnCrawlSample(base::Value value) {
                &CaptchaExecutor::CrawlNext);
 }
 
-void CaptchaExecutor::ParkCrawl() {
+void CaptchaExecutor::ParkCrawl(const std::string& stop_reason) {
   timer_.Stop();
   // No watchdog while parked: the wait for finish-captcha-crawl is a caller
   // decision, not a stuck gesture. The registry owns the abandoned-press
@@ -700,9 +751,11 @@ void CaptchaExecutor::ParkCrawl() {
   result.execute_ms = execute_ms_;
   result.last_px = crawl_px_;
   result.samples = std::move(crawl_samples_);
+  result.stop_reason = stop_reason;
   result.detail = base::StrCat({"events=", base::NumberToString(events_sent_),
                                 " samples=",
-                                base::NumberToString(sample_count)});
+                                base::NumberToString(sample_count), " stop=",
+                                stop_reason});
   pending_result_ = std::move(result);
   PostPendingResult();
 }
@@ -769,6 +822,97 @@ void CaptchaExecutor::FinishCrawl(
   timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
 }
 
+void CaptchaExecutor::RunClick(
+    std::string_view selector,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (started_) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = "this executor has already run";
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+    return;
+  }
+  started_ = true;
+  mode_ = Mode::kClick;
+  callback_ = std::move(callback);
+  click_selector_ = std::string(selector);
+  t0_ = base::TimeTicks::Now();
+  const base::TimeTicks cap = t0_ + kMaxCrawlTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - t0_, this,
+                  &CaptchaExecutor::OnWatchdog);
+  if (cancel_before_run_) {
+    Finish("error", "cancelled",
+           base::StrCat(
+               {"cancelled before RunClick(): ", pre_cancel_reason_}));
+    return;
+  }
+  if (!frame_ || !web_contents() || !frame_->IsRenderFrameLive()) {
+    Finish("error", "execute-failed", "no live frame for this executor");
+    return;
+  }
+  if (click_selector_.empty()) {
+    Finish("error", "bad-selector", "no selector to click");
+    return;
+  }
+  if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
+    Finish("stale", "deadline-exceeded",
+           "the deadline had passed before RunClick()");
+    return;
+  }
+  BeginMapping();
+}
+
+void CaptchaExecutor::StartClick() {
+  if (finished_) {
+    return;
+  }
+  if (!frame_) {
+    Finish("error", "execute-failed", "the frame died before the click");
+    return;
+  }
+  // Resolve the element first: the click must land where it is NOW, and a
+  // missing/hidden/offscreen control sends no input at all.
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(BuildClickTargetScript(click_selector_)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnClickTarget,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnClickTarget(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const std::optional<double> x = dict ? dict->FindDouble("x") : std::nullopt;
+  const std::optional<double> y = dict ? dict->FindDouble("y") : std::nullopt;
+  if (!ok || !x || !y || !std::isfinite(*x) || !std::isfinite(*y)) {
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", why && !why->empty() ? *why : std::string("missing"),
+           "the click target could not be resolved in the frame");
+    return;
+  }
+  // One move onto the centre, the press, and the release 60 ms later - never
+  // a drag (the release carries the same point) - through the same Tick()
+  // schedule as the other gestures, so the button guarantee is shared.
+  actions_.clear();
+  action_index_ = 0;
+  actions_.push_back(
+      {GestureAction::Kind::kMove, *x, *y, base::TimeDelta()});
+  actions_.push_back({GestureAction::Kind::kDown, *x, *y, base::TimeDelta()});
+  actions_.push_back(
+      {GestureAction::Kind::kUp, *x, *y, kClickHoldMs});
+  timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
+}
+
 void CaptchaExecutor::StartGesture() {
   if (finished_) {
     return;
@@ -814,6 +958,16 @@ void CaptchaExecutor::Tick() {
     case GestureAction::Kind::kMove: {
       if (!SendMouseEvent(action.kind, press_open_, action.css_x, action.css_y,
                           0)) {
+        if (acted_ && mode_ == Mode::kClick) {
+          // The press was delivered; the widget died before the release. The
+          // page already got the click, so report it (the caller then waits on
+          // a challenge that is about to retire).
+          press_open_ = false;
+          Finish("clicked", "frame-gone",
+                 base::StrCat({"the frame widget died mid-click (events=",
+                               base::NumberToString(events_sent_), ")"}));
+          return;
+        }
         if (acted_) {
           // The frame was replaced (cross-process navigation) mid-drag after
           // the press: stop sending, release state, and let the verdict poll
@@ -857,6 +1011,13 @@ void CaptchaExecutor::Tick() {
     // (header contract), not the run since Run().
     execute_ms_ = (base::TimeTicks::Now() - press_at_).InMilliseconds();
     execute_measured_ = true;
+    if (mode_ == Mode::kClick) {
+      // A click has no verdict to wait for: the release was delivered, which
+      // is the whole result.
+      Finish("clicked", std::string(),
+             base::StrCat({"events=", base::NumberToString(events_sent_)}));
+      return;
+    }
     StartVerify();
     return;
   }
@@ -1227,6 +1388,17 @@ void CaptchaExecutor::RenderFrameDeleted(
     // The registry's safety timer ends the session (Cancel/release) and the
     // next finish call reports the failure.
     press_open_ = false;
+    return;
+  }
+  if (mode_ == Mode::kClick) {
+    // A click has no verdict either: both states end the run here, and the
+    // press (if any) died with the widget.
+    press_open_ = false;
+    Finish(acted_ ? "clicked" : "error",
+           acted_ ? "frame-gone" : "execute-failed",
+           base::StrCat({"the frame was deleted during the click (acted=",
+                         acted_ ? "1" : "0", ", events=",
+                         base::NumberToString(events_sent_), ")"}));
     return;
   }
   if (!acted_) {

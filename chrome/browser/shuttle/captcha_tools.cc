@@ -182,6 +182,15 @@ void FinishCaptchaCrawlTool(const ToolContext& context,
   CaptchaRegistry::Get().FinishCaptchaCrawl(args, std::move(callback));
 }
 
+void ResetCaptchaChallengeTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // Selector and argument validation live in the registry, with the challenge
+  // and session checks that must not steal a live crawl or solve.
+  CaptchaRegistry::Get().ResetChallenge(args, std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {
