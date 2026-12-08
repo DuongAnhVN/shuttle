@@ -48,6 +48,8 @@ constexpr base::TimeDelta kEventDebounce = base::Milliseconds(120);
 // the registry re-collect, and the collector's scrollIntoView would then
 // fight the user), plus image natural sizes and src lengths. It lets the
 // registry notice an image swap or a moved widget without a fresh collect.
+// The roles come from the rule's role map (ITEM 3); `root-sanity` refuses a
+// root that is the page itself or covers most of the viewport.
 constexpr char kCheckScriptPrefix[] = R"JS((() => {
   let rules = [];
   try { rules = JSON.parse( )JS";
@@ -79,7 +81,6 @@ constexpr char kCheckScriptSuffix[] = R"JS(); } catch (e) { return '[]'; }
   };
   for (const r of rules) {
     const res = {id: r.id, state: 'none', missing: [], key: ''};
-    const spec = r.b || {};
     const root = qs(document, r.root);
     if (root === BAD) { res.missing.push('bad-selector'); out.push(res); continue; }
     if (!root) { out.push(res); continue; }
@@ -90,6 +91,17 @@ constexpr char kCheckScriptSuffix[] = R"JS(); } catch (e) { return '[]'; }
       continue;
     }
     const rootBox = root.getBoundingClientRect();
+    // Root sanity (ITEM 3): the page itself, or a root that covers most of the
+    // viewport, is not a widget. Kept in sync with CaptchaRootSanityOk in
+    // captcha_rules.cc (same 900 px / 60% bounds).
+    const rootSel = String(r.root || '').trim().toLowerCase();
+    const rootWide = rootBox.width > 900 || rootBox.height > 900 ||
+        rootBox.width > 0.6 * innerWidth || rootBox.height > 0.6 * innerHeight;
+    if (rootSel === 'html' || rootSel === 'body' || rootSel === ':root' || rootWide) {
+      res.missing.push('root-sanity');
+      out.push(res);
+      continue;
+    }
     let excluded = false;
     let bad = false;
     for (const s of r.exc || []) {
@@ -116,20 +128,47 @@ constexpr char kCheckScriptSuffix[] = R"JS(); } catch (e) { return '[]'; }
       out.push(res);
       continue;
     }
-    const roles = [['bg', spec.background], ['pc', spec.piece],
-                   ['hd', spec.handle], ['tr', spec.track]];
-    for (const pair of roles) {
-      const el = qs(root, pair[1]);
-      if (el === BAD) { bad = true; break; }
-      if (!el) { res.missing.push('missing-' + pair[0]); continue; }
-      if (r.vis && !visible(el)) { res.missing.push('hidden-' + pair[0]); continue; }
-      if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth === 0)) {
-        res.missing.push('loading-' + pair[0]);
+    const roles = r.roles || [];
+    for (const role of roles) {
+      const code = role.n;
+      if (role.a) {
+        // A group role: every match must be present and painted; the key uses
+        // the first match (deterministic) plus the match count.
+        let list = null;
+        try { list = root.querySelectorAll(role.s); } catch (e) { bad = true; break; }
+        if (!list || !list.length) {
+          if (role.r) res.missing.push('missing-' + code);
+          continue;
+        }
+        let allPainted = true;
+        for (const e2 of list) {
+          if (r.vis && !visible(e2)) { allPainted = false; break; }
+          if (e2.tagName === 'IMG' && (!e2.complete || e2.naturalWidth === 0)) { allPainted = false; break; }
+        }
+        if (!allPainted) {
+          if (role.r) res.missing.push('hidden-' + code);
+          continue;
+        }
+        res.key += code + ':' + list.length + ':' + rel(list[0], rootBox) + '#';
         continue;
       }
-      res.key += pair[0] + ':' + rel(el, rootBox) + '#';
+      const el = qs(root, role.s);
+      if (el === BAD) { bad = true; break; }
+      if (!el) {
+        if (role.r) res.missing.push('missing-' + code);
+        continue;
+      }
+      if (r.vis && !visible(el)) {
+        if (role.r) res.missing.push('hidden-' + code);
+        continue;
+      }
+      if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth === 0)) {
+        if (role.r) res.missing.push('loading-' + code);
+        continue;
+      }
+      res.key += code + ':' + rel(el, rootBox) + '#';
       if (el.tagName === 'IMG') {
-        res.key += pair[0] + ':' + el.naturalWidth + 'x' + el.naturalHeight +
+        res.key += code + ':' + el.naturalWidth + 'x' + el.naturalHeight +
             ':' + String(el.currentSrc || el.src || '').length + '#';
       }
     }

@@ -10,6 +10,7 @@
 
 #include "base/json/json_reader.h"
 #include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/values.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -428,7 +429,9 @@ TEST(CaptchaRulesResetSelectorTest, VendorSelectorAndBounds) {
 TEST(CaptchaRulesRoleTest, ControlRolesAreHandleAndTrack) {
   // The knob and the rail animate on their own (a pulsing repaint about every
   // 1.3 s on Shopee), so recheck treats them as geometry-only. Everything
-  // else is puzzle content and keeps exact byte equality.
+  // else is puzzle content and keeps exact byte equality. This name mapping is
+  // only the puzzle-slide alias expansion now; a generic rule declares its
+  // kind explicitly.
   EXPECT_TRUE(IsCaptchaControlRole("handle"));
   EXPECT_TRUE(IsCaptchaControlRole("track"));
   EXPECT_FALSE(IsCaptchaControlRole("background"));
@@ -438,6 +441,232 @@ TEST(CaptchaRulesRoleTest, ControlRolesAreHandleAndTrack) {
   EXPECT_FALSE(IsCaptchaControlRole(""));
   EXPECT_FALSE(IsCaptchaControlRole("Handle"));
   EXPECT_FALSE(IsCaptchaControlRole("handle "));
+}
+
+// --- Role map (ITEM 3) ---------------------------------------------------------------
+
+namespace {
+
+// Parses one rule object inside a valid snapshot.
+bool ParseOneRuleJson(const std::string& rule_json, CaptchaRule* rule,
+                      std::string* error) {
+  base::DictValue args =
+      base::DictValue().Set("revision", 1).Set("rules", base::ListValue());
+  args.FindList("rules")->Append(base::Value(ParseDict(rule_json)));
+  int revision = 0;
+  std::vector<CaptchaRule> rules;
+  std::vector<CaptchaRulesError> errors;
+  if (!ParseCaptchaRules(args, &revision, &rules, &errors) || rules.size() != 1) {
+    *error = errors.empty() ? "parse failed" : errors.front().error;
+    return false;
+  }
+  *rule = std::move(rules[0]);
+  return true;
+}
+
+const char kGenericRuleJson[] = R"({
+  "id": "generic-grid",
+  "enabled": true,
+  "match": {"page": {"hosts": ["a.com"]}},
+  "detect": {"root": "div.grid"},
+  "type": "generic",
+  "roles": {
+    "tile": {"selector": ".tile", "all": true},
+    "status": {"selector": ".status", "required": true, "kind": "control"},
+    "answer": {"selector": ".answer", "required": true}
+  }
+})";
+
+}  // namespace
+
+TEST(CaptchaRulesRolesTest, ParsesTheRoleMapWithDefaults) {
+  CaptchaRule rule;
+  std::string error;
+  ASSERT_TRUE(ParseOneRuleJson(kGenericRuleJson, &rule, &error)) << error;
+  EXPECT_TRUE(rule.generic);
+  ASSERT_EQ(rule.roles.size(), 3u);
+  const CaptchaRoleSpec* tile = FindCaptchaRole(rule, "tile");
+  ASSERT_TRUE(tile);
+  EXPECT_EQ(tile->selector, ".tile");
+  EXPECT_FALSE(tile->required);
+  EXPECT_FALSE(tile->control);
+  EXPECT_TRUE(tile->all);
+  const CaptchaRoleSpec* status = FindCaptchaRole(rule, "status");
+  ASSERT_TRUE(status);
+  EXPECT_TRUE(status->required);
+  EXPECT_TRUE(status->control);
+  EXPECT_FALSE(status->all);
+  const CaptchaRoleSpec* answer = FindCaptchaRole(rule, "answer");
+  ASSERT_TRUE(answer);
+  EXPECT_TRUE(answer->required);
+  EXPECT_FALSE(answer->control);
+  EXPECT_TRUE(CaptchaRuleHasContentRole(rule));
+  EXPECT_FALSE(FindCaptchaRole(rule, "missing"));
+  // A generic rule serializes its role map (kind and defaults explicit) and
+  // its snapshot identity round-trips through the parser.
+  const std::string canonical = CanonicalRuleJson(rule);
+  EXPECT_NE(canonical.find(R"("type":"generic")"), std::string::npos);
+  EXPECT_NE(canonical.find(R"("kind":"control")"), std::string::npos);
+  EXPECT_EQ(canonical.find("\"binding\""), std::string::npos);
+  CaptchaRule again;
+  ASSERT_TRUE(ParseOneRuleJson(canonical, &again, &error)) << error;
+  EXPECT_EQ(CanonicalRuleJson(again), canonical);
+  EXPECT_EQ(CaptchaRuleHash(again), CaptchaRuleHash(rule));
+}
+
+TEST(CaptchaRulesRolesTest, LimitsAndKindsAreEnforced) {
+  CaptchaRule rule;
+  std::string error;
+  auto rejected = [&](const std::string& rule_json) {
+    return !ParseOneRuleJson(rule_json, &rule, &error);
+  };
+  // At least one content role.
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{
+      "a":{"selector":"a","kind":"control"}}})"));
+  // At most 12 roles.
+  std::string many;
+  for (int i = 0; i < 13; ++i) {
+    if (i) {
+      many += ",";
+    }
+    many += "\"r" + base::NumberToString(i) + "\":{\"selector\":\".c" +
+            base::NumberToString(i) + "\"}";
+  }
+  EXPECT_TRUE(rejected(base::StrCat(
+      {std::string(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},)"),
+       R"("detect":{"root":"r"},"type":"generic","roles":{)", many, "}}"})));
+  // Role name syntax, selector bounds, kind vocabulary and unknown keys.
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{
+      "Bad": {"selector":".c"}}})"));
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{
+      "ok": {"selector":""}}})"));
+  EXPECT_TRUE(rejected(base::StrCat(
+      {std::string(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},)"
+                   R"("detect":{"root":"r"},"type":"generic","roles":{)"
+                   R"("ok": {"selector":")"),
+       std::string(513, 'a'), "\"}}}"})));
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{
+      "ok": {"selector":".c","kind":"puzzle"}}})"));
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{
+      "ok": {"selector":".c","extra":true}}})"));
+  // Roles and binding never mix (each type keeps its own wire form).
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"generic","roles":{"ok":{"selector":".c"}},
+    "binding":{"background":"b","piece":"p","handle":"h","track":"t"}})"));
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"puzzle-slide","roles":{"ok":{"selector":".c"}},
+    "binding":{"background":"b","piece":"p","handle":"h","track":"t"}})"));
+  // An unknown type is refused.
+  EXPECT_TRUE(rejected(R"({"id":"x","enabled":true,"match":{"page":{"hosts":["a.com"]}},
+    "detect":{"root":"r"},"type":"widget","binding":{
+      "background":"b","piece":"p","handle":"h","track":"t"}})"));
+}
+
+TEST(CaptchaRulesRolesTest, PuzzleSlideExpandsToTheLegacyRoles) {
+  base::DictValue args =
+      base::DictValue().Set("revision", 1).Set("rules", base::ListValue());
+  args.FindList("rules")->Append(base::Value(ParseDict(kGoodRuleJson)));
+  int revision = 0;
+  std::vector<CaptchaRule> rules;
+  std::vector<CaptchaRulesError> errors;
+  ASSERT_TRUE(ParseCaptchaRules(args, &revision, &rules, &errors))
+      << (errors.empty() ? "" : errors.front().error);
+  ASSERT_EQ(rules.size(), 1u);
+  const CaptchaRule& rule = rules[0];
+  EXPECT_FALSE(rule.generic);
+  ASSERT_EQ(rule.roles.size(), 4u);
+  const char* kNames[] = {"background", "piece", "handle", "track"};
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(rule.roles[i].name, kNames[i]);
+    EXPECT_TRUE(rule.roles[i].required);
+    EXPECT_FALSE(rule.roles[i].all);
+    EXPECT_EQ(rule.roles[i].control, IsCaptchaControlRole(kNames[i]));
+  }
+  EXPECT_EQ(rule.roles[0].selector, ".bg");
+  EXPECT_EQ(rule.roles[1].selector, ".piece");
+  EXPECT_EQ(rule.roles[2].selector, ".hd");
+  EXPECT_EQ(rule.roles[3].selector, ".tr");
+  EXPECT_TRUE(CaptchaRuleHasContentRole(rule));
+  // The alias keeps the pre-ITEM-3 wire shape (binding, no roles), so the
+  // snapshot identity and an idempotent re-send of the same revision survive.
+  const std::string canonical = CanonicalRuleJson(rule);
+  EXPECT_EQ(canonical.find("\"roles\""), std::string::npos);
+  EXPECT_NE(canonical.find("\"binding\""), std::string::npos);
+  EXPECT_NE(canonical.find("\"type\":\"puzzle-slide\""), std::string::npos);
+}
+
+// --- Root sanity (ITEM 3) ------------------------------------------------------------
+
+TEST(CaptchaRulesRootSanityTest, PageContainersAndOversizedRootsAreRefused) {
+  // The page itself, in any spelling.
+  EXPECT_FALSE(CaptchaRootSanityOk("html", 0, 0, 300, 200, 1280, 720));
+  EXPECT_FALSE(CaptchaRootSanityOk(" BODY ", 0, 0, 300, 200, 1280, 720));
+  EXPECT_FALSE(CaptchaRootSanityOk(":root", 0, 0, 300, 200, 1280, 720));
+  // A real widget passes.
+  EXPECT_TRUE(CaptchaRootSanityOk("div.pz", 10, 10, 340, 400, 1280, 720));
+  // Over 900 px in either axis.
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 901, 100, 2000, 2000));
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 100, 901, 2000, 2000));
+  // Over 60% of the viewport in either axis.
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 800, 100, 1280, 720));
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 100, 500, 1280, 720));
+  EXPECT_TRUE(CaptchaRootSanityOk("div.pz", 0, 0, 700, 400, 1280, 720));
+  // No layout and non-finite input: refused.
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 0, 0, 1280, 720));
+  EXPECT_FALSE(
+      CaptchaRootSanityOk("div.pz", std::nan(""), 0, 10, 10, 1280, 720));
+  // An unknown viewport skips only the percentage bounds.
+  EXPECT_TRUE(CaptchaRootSanityOk("div.pz", 0, 0, 800, 700, 0, 0));
+  EXPECT_FALSE(CaptchaRootSanityOk("div.pz", 0, 0, 901, 700, 0, 0));
+}
+
+// --- ruleHash (ITEM 3) ---------------------------------------------------------------
+
+TEST(CaptchaRulesHashTest, IsStableSixteenLowercaseHex) {
+  CaptchaRule rule;
+  std::string error;
+  ASSERT_TRUE(ParseOneRuleJson(kGenericRuleJson, &rule, &error)) << error;
+  const std::string hash = CaptchaRuleHash(rule);
+  EXPECT_EQ(hash.size(), 16u);
+  for (char c : hash) {
+    EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) << hash;
+  }
+  EXPECT_EQ(CaptchaRuleHash(rule), hash);  // deterministic
+  // Any rule change moves the hash.
+  CaptchaRule changed = rule;
+  changed.roles.front().selector = ".tile2";
+  EXPECT_NE(CaptchaRuleHash(changed), hash);
+  changed = rule;
+  changed.enabled = false;
+  EXPECT_NE(CaptchaRuleHash(changed), hash);
+}
+
+TEST(CaptchaRulesHashTest, PuzzleSlideCanonicalIdentityIsPinned) {
+  // The alias must keep the pre-ITEM-3 canonical JSON byte for byte, so an
+  // existing snapshot (and its hash) survives the upgrade. Expected value is
+  // sha256 of the canonical JSON, first 16 hex chars:
+  // {"binding":{"background":"b","handle":"h","piece":"p","track":"t"},
+  //  "detect":{"excludedSelectors":[],"requireVisible":true,
+  //            "requiredSelectors":[],"root":"div.pz"},
+  //  "enabled":true,"id":"hash-rule",
+  //  "match":{"page":{"hosts":["a.com"]}},"type":"puzzle-slide"}
+  CaptchaRule rule;
+  std::string error;
+  ASSERT_TRUE(
+      ParseOneRuleJson(
+          R"({"id":"hash-rule","enabled":true,)"
+          R"("match":{"page":{"hosts":["a.com"]}},)"
+          R"("detect":{"root":"div.pz"},"type":"puzzle-slide",)"
+          R"("binding":{"background":"b","piece":"p","handle":"h",)"
+          R"("track":"t"}})",
+          &rule, &error))
+      << error;
+  EXPECT_EQ(CaptchaRuleHash(rule), "3d09f2f279440594");
 }
 
 }  // namespace

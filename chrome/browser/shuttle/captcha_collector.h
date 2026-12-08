@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/types/expected.h"
@@ -31,9 +32,21 @@ namespace shuttle {
 // literal (base::GetQuotedJSONString) handed to querySelector inside a
 // try/catch, never concatenated as code.
 
-// A rule's role -> CSS selector map (contract §1 `binding`, plus the `detect`
-// root so geometry can be reported for the widget container). Empty string =
-// the role is not bound.
+// One role of the rule's role map (ITEM 3), flattened for the collector:
+// `control` roles are geometry-only for freshness and excluded from the state
+// digest; `all` roles are groups (every match measured, union box).
+struct CaptchaRoleBinding {
+  std::string name;
+  std::string selector;
+  bool required = false;
+  bool control = false;
+  bool all = false;
+};
+
+// A rule's role -> CSS selector map (contract §1 `binding` / `roles`, plus the
+// `detect` root so geometry can be reported for the widget container). Empty
+// string = the role is not bound. `roles` is authoritative; `binding` is the
+// puzzle-slide alias the registry expands into it.
 struct CaptchaBindingSpec {
   CaptchaBindingSpec();
   CaptchaBindingSpec(const CaptchaBindingSpec&);
@@ -47,6 +60,7 @@ struct CaptchaBindingSpec {
   std::string handle;
   std::string track;
   std::string instruction;
+  std::vector<CaptchaRoleBinding> roles;
 };
 
 // One role's picture. `source` records where it came from:
@@ -89,6 +103,10 @@ struct CollectedChallenge {
   std::map<std::string, CaptchaBox> geometry;
   std::optional<std::string> instruction;
   std::string digest;
+  // The frame viewport at capture (CSS px): the root-sanity check re-runs at
+  // every challenge tool call with these, without a new page read.
+  int viewport_width = 0;
+  int viewport_height = 0;
 };
 
 enum class CollectError {

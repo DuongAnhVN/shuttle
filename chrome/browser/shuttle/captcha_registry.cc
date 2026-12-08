@@ -92,19 +92,25 @@ bool GetDouble(const base::DictValue& dict,
 }
 
 // The contract's Outcome object. `verified` is true only for "verified".
+// `rule_hash` is the challenge's rule identity (ITEM 3); empty when the
+// challenge could not be resolved.
 base::DictValue MakeOutcome(const std::string& outcome,
                             bool acted,
                             const std::string& reason,
                             int capture_ms,
                             int64_t execute_ms,
                             int64_t total_ms,
-                            const std::string& detail) {
+                            const std::string& detail,
+                            const std::string& rule_hash = std::string()) {
   base::DictValue value;
   value.Set("outcome", outcome);
   value.Set("acted", acted);
   value.Set("verified", outcome == "verified");
   if (!reason.empty()) {
     value.Set("reason", reason);
+  }
+  if (!rule_hash.empty()) {
+    value.Set("ruleHash", rule_hash);
   }
   base::DictValue timings;
   if (capture_ms > 0) {
@@ -129,6 +135,18 @@ CaptchaBindingSpec ToBindingSpec(const CaptchaRule& rule) {
   spec.handle = rule.binding.handle;
   spec.track = rule.binding.track;
   spec.instruction = rule.binding.instruction;
+  // The role pipeline is authoritative (ITEM 3): puzzle-slide's expansion and
+  // a generic rule's own map both arrive here.
+  spec.roles.clear();
+  for (const CaptchaRoleSpec& role : rule.roles) {
+    CaptchaRoleBinding binding;
+    binding.name = role.name;
+    binding.selector = role.selector;
+    binding.required = role.required;
+    binding.control = role.control;
+    binding.all = role.all;
+    spec.roles.push_back(std::move(binding));
+  }
   return spec;
 }
 
@@ -157,7 +175,30 @@ CaptchaVerifySpec ToVerifySpec(const CaptchaRule& rule) {
     spec.failure.push_back(
         {CaptchaPredicateKind::kTextAppears, rule.failure.text});
   }
+  // contentChanged predicates carry a ROLE NAME (ITEM 3 point 5); the executor
+  // resolves it against this map when it builds the page script.
+  for (const CaptchaRoleSpec& role : rule.roles) {
+    spec.role_selectors.emplace(role.name, role.selector);
+  }
   return spec;
+}
+
+// ITEM 3 root sanity: the stored capture's root box against the capture's own
+// viewport. Empty when sane; the refusal slug otherwise. Evaluated again at
+// every challenge tool call (detection already gated it before any input).
+std::string RootSanityProblem(const CaptchaRule& rule,
+                              const CollectedChallenge& collected) {
+  const auto root = collected.geometry.find("root");
+  if (root == collected.geometry.end()) {
+    return "root-sanity";  // no measured root: the capture cannot be trusted
+  }
+  if (!CaptchaRootSanityOk(rule.detect.root, root->second.x, root->second.y,
+                           root->second.width, root->second.height,
+                           collected.viewport_width,
+                           collected.viewport_height)) {
+    return "root-sanity";
+  }
+  return std::string();
 }
 
 }  // namespace
@@ -419,6 +460,7 @@ void CaptchaRegistry::OnWidgetState(content::WebContents* contents,
       fresh->frame_key = frame_key;
       fresh->rule_id = rule->id;
       fresh->rule = *rule;
+      fresh->rule_hash = CaptchaRuleHash(*rule);
       fresh->frame_url = frame->GetLastCommittedURL().spec();
       Challenge* raw = fresh.get();
       challenges_.emplace(raw->id, std::move(fresh));
@@ -494,6 +536,13 @@ void CaptchaRegistry::OnCollected(
     return;  // a solve is using the stored snapshot: the next pass re-collects
   }
   CollectedChallenge collected = std::move(*result);
+  // ITEM 3 root sanity at detection: a root that is the page itself or that
+  // covers most of the viewport is not a widget, so the challenge is refused
+  // before any capture is stored (no challenge-ready event).
+  if (!RootSanityProblem(ch->rule, collected).empty()) {
+    RetireChallenge(ch, "root-sanity");
+    return;
+  }
   const bool same = ch->collected && ch->digest == collected.digest;
   ch->capture_ms =
       static_cast<int>((base::TimeTicks::Now() - started).InMilliseconds());
@@ -634,6 +683,10 @@ void CaptchaRegistry::DiagnoseRecheck(const std::string& challenge_id,
     std::move(callback).Run(ToolResult::Error("capture-unavailable"));
     return;
   }
+  if (!RootSanityProblem(challenge.rule, *challenge.collected).empty()) {
+    std::move(callback).Run(ToolResult::Error("root-sanity"));
+    return;
+  }
   // Resolve the leased target again before using the saved raw tab pointer.
   content::WebContents* contents = SessionManager::FindTab(challenge.target_id);
   content::RenderFrameHost* frame =
@@ -649,14 +702,15 @@ void CaptchaRegistry::DiagnoseRecheck(const std::string& challenge_id,
       frame, ToBindingSpec(challenge.rule), *challenge.collected,
       base::BindOnce(
           [](base::WeakPtr<CaptchaRegistry> registry, std::string id,
-             int64_t revision, int64_t captured_at, ToolCallback callback,
-             RecheckResult result) {
+             std::string rule_hash, int64_t revision, int64_t captured_at,
+             ToolCallback callback, RecheckResult result) {
             if (!registry) {
               return;
             }
             --registry->diagnostics_in_flight_;
             base::DictValue value = std::move(result.diagnostic);
             value.Set("challengeId", id);
+            value.Set("ruleHash", rule_hash);
             value.Set("stateRevision", static_cast<int>(revision));
             value.Set("capturedAtMs", static_cast<double>(captured_at));
             value.Set(
@@ -669,8 +723,9 @@ void CaptchaRegistry::DiagnoseRecheck(const std::string& challenge_id,
             std::move(callback).Run(
                 ToolResult::Json(base::Value(std::move(value))));
           },
-          weak_factory_.GetWeakPtr(), challenge.id, challenge.state_revision,
-          challenge.captured_at_ms, std::move(callback)),
+          weak_factory_.GetWeakPtr(), challenge.id, challenge.rule_hash,
+          challenge.state_revision, challenge.captured_at_ms,
+          std::move(callback)),
       /*diagnostic=*/true);
 }
 
@@ -707,39 +762,50 @@ void CaptchaRegistry::SolveChallenge(const base::DictValue& args,
   if (IsBusyState(challenge->state)) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "captcha-in-progress", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   if (challenge->collect_in_flight) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "challenge-capturing", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   if (revision.value() < challenge->state_revision) {
     // An older view: answer stale, send no input (contract §2).
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "stale", false, std::string(), challenge->capture_ms, 0, 0,
-        "older stateRevision"))));
+        "older stateRevision", challenge->rule_hash))));
     return;
   }
   if (revision.value() > challenge->state_revision) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "bad-solution", challenge->capture_ms, 0, 0,
-        "stateRevision is ahead of the challenge"))));
+        "stateRevision is ahead of the challenge",
+        challenge->rule_hash))));
     return;
   }
   if (!std::isfinite(slide_x_proportion) || slide_x_proportion < 0.0 ||
       slide_x_proportion > 1.0) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "bad-solution", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   if (!challenge->collected) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "capture-failed", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
+    return;
+  }
+  // ITEM 3 root sanity: re-checked here so a capture taken before a layout
+  // change (or a bad rule) can never drive input.
+  if (const std::string root_problem =
+          RootSanityProblem(challenge->rule, *challenge->collected);
+      !root_problem.empty()) {
+    std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
+        "error", false, root_problem, challenge->capture_ms, 0, 0,
+        std::string(), challenge->rule_hash))));
     return;
   }
   content::RenderFrameHost* frame =
@@ -748,7 +814,7 @@ void CaptchaRegistry::SolveChallenge(const base::DictValue& args,
     RetireChallenge(challenge, "frame-gone");
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "challenge-gone", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   challenge->state = "solving";
@@ -807,7 +873,8 @@ void CaptchaRegistry::OnRechecked(base::WeakPtr<Challenge> challenge,
     ch->state = "captured";
     if (callback) {
       std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
-          "stale", false, why, ch->capture_ms, 0, total_ms, std::string()))));
+          "stale", false, why, ch->capture_ms, 0, total_ms, std::string(),
+          ch->rule_hash))));
     }
     StartCollect(ch);
     return;
@@ -935,19 +1002,28 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
   if (revision.value() < challenge->state_revision) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "stale", false, std::string(), challenge->capture_ms, 0, 0,
-        "older stateRevision"))));
+        "older stateRevision", challenge->rule_hash))));
     return;
   }
   if (revision.value() > challenge->state_revision) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "bad-solution", challenge->capture_ms, 0, 0,
-        "stateRevision is ahead of the challenge"))));
+        "stateRevision is ahead of the challenge",
+        challenge->rule_hash))));
     return;
   }
   if (!challenge->collected) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "capture-failed", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
+    return;
+  }
+  if (const std::string root_problem =
+          RootSanityProblem(challenge->rule, *challenge->collected);
+      !root_problem.empty()) {
+    std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
+        "error", false, root_problem, challenge->capture_ms, 0, 0,
+        std::string(), challenge->rule_hash))));
     return;
   }
   // Press point, sampled travel and step from the collected snapshot, exactly
@@ -960,7 +1036,7 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
       track == geometry.end()) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "geometry-missing", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   const std::optional<CaptchaCrawlMath> plan = BuildCrawlPlan(
@@ -971,7 +1047,7 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
   if (!plan) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "geometry-missing", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   content::RenderFrameHost* frame =
@@ -980,7 +1056,7 @@ void CaptchaRegistry::SampleCaptchaTrajectory(const base::DictValue& args,
     RetireChallenge(challenge, "frame-gone");
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", false, "challenge-gone", challenge->capture_ms, 0, 0,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
     return;
   }
   challenge->state = "solving";
@@ -1040,7 +1116,8 @@ void CaptchaRegistry::OnCrawlRechecked(base::WeakPtr<Challenge> challenge,
     ch->state = "captured";
     if (callback) {
       std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
-          "stale", false, why, ch->capture_ms, 0, total_ms, std::string()))));
+          "stale", false, why, ch->capture_ms, 0, total_ms, std::string(),
+          ch->rule_hash))));
     }
     StartCollect(ch);
     return;
@@ -1165,6 +1242,7 @@ void CaptchaRegistry::OnCrawlStarted(base::WeakPtr<Challenge> challenge,
   value.Set("samples", std::move(samples));
   value.Set("lastPx", ch->crawl_last_px);
   value.Set("limitPx", ch->crawl_limit_px);
+  value.Set("ruleHash", ch->rule_hash);
   // Why sampling stopped: "limit" (swept to limitPx) or "stopProportion"
   // (the early stop). The documented keys above keep their meaning.
   value.Set("stoppedBy", ch->crawl_stop_reason.empty()
@@ -1204,6 +1282,14 @@ void CaptchaRegistry::FinishCaptchaCrawl(const base::DictValue& args,
   Challenge* ch = it->second.get();
   if (!ch->crawl_parked || !ch->executor) {
     std::move(callback).Run(ToolResult::Error("no-session"));
+    return;
+  }
+  if (!ch->collected) {
+    std::move(callback).Run(ToolResult::Error("capture-unavailable"));
+    return;
+  }
+  if (!RootSanityProblem(ch->rule, *ch->collected).empty()) {
+    std::move(callback).Run(ToolResult::Error("root-sanity"));
     return;
   }
   double target = ch->crawl_last_px;  // omitted: release where we are
@@ -1253,6 +1339,7 @@ void CaptchaRegistry::FinishCaptchaCrawl(const base::DictValue& args,
 
 struct CaptchaRegistry::ResetWait {
   std::string id;              // the challenge the click was aimed at
+  std::string rule_hash;       // its rule identity (ITEM 3)
   std::string background_b64;  // encoded background bytes at click time
   std::string digest;          // internal digest fallback (never returned)
   base::WeakPtr<Challenge> challenge;
@@ -1304,6 +1391,10 @@ void CaptchaRegistry::ResetChallenge(const base::DictValue& args,
     std::move(callback).Run(ToolResult::Error("capture-unavailable"));
     return;
   }
+  if (!RootSanityProblem(challenge->rule, *challenge->collected).empty()) {
+    std::move(callback).Run(ToolResult::Error("root-sanity"));
+    return;
+  }
   content::RenderFrameHost* frame =
       FindFrame(challenge->contents, challenge->frame_key);
   if (!frame) {
@@ -1315,6 +1406,7 @@ void CaptchaRegistry::ResetChallenge(const base::DictValue& args,
   // no encoded image.
   auto wait = std::make_shared<ResetWait>();
   wait->id = challenge->id;
+  wait->rule_hash = challenge->rule_hash;
   const auto background = challenge->collected->images.find("background");
   if (background != challenge->collected->images.end()) {
     wait->background_b64 = background->second.b64;
@@ -1399,6 +1491,7 @@ void CaptchaRegistry::PollResetWait(std::shared_ptr<ResetWait> wait) {
   wait->callback = ToolCallback();
   base::DictValue value;
   value.Set("challengeId", wait->id);
+  value.Set("ruleHash", wait->rule_hash);
   value.Set("clicked", true);
   value.Set("changed", changed);
   value.Set("waitedMs",
@@ -1443,7 +1536,7 @@ void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
       ToolCallback callback = std::move(ch->solve_callback);
       std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
           outcome, result.acted, reason, ch->capture_ms, result.execute_ms,
-          total_ms, result.detail))));
+          total_ms, result.detail, ch->rule_hash))));
     }
     if (ch->retire_after_solve) {
       ch->retire_after_solve = false;
@@ -1471,7 +1564,7 @@ void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
     ToolCallback callback = std::move(ch->solve_callback);
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         outcome, result.acted, reason, ch->capture_ms, result.execute_ms,
-        total_ms, result.detail))));
+        total_ms, result.detail, ch->rule_hash))));
   }
   if (ch->retire_after_solve) {
     ch->retire_after_solve = false;
@@ -1537,7 +1630,7 @@ void CaptchaRegistry::AbortSolve(Challenge* challenge,
   if (callback) {
     std::move(callback).Run(ToolResult::Json(base::Value(MakeOutcome(
         "error", maybe_acted, reason, challenge->capture_ms, 0, total_ms,
-        std::string()))));
+        std::string(), challenge->rule_hash))));
   }
   if (IsLiveState(challenge->state)) StartCollect(challenge);
 }
@@ -1574,6 +1667,7 @@ void CaptchaRegistry::CancelChallenge(const std::string& challenge_id,
   base::DictValue value;
   value.Set("ok", true);
   value.Set("state", challenge->state);
+  value.Set("ruleHash", challenge->rule_hash);
   std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
 }
 
@@ -1616,7 +1710,8 @@ void CaptchaRegistry::GetChallenge(const std::string& challenge_id,
   value.Set("challengeId", challenge.id);
   value.Set("targetId", challenge.target_id);
   value.Set("ruleId", challenge.rule_id);
-  value.Set("type", "puzzle-slide");
+  value.Set("ruleHash", challenge.rule_hash);
+  value.Set("type", challenge.rule.generic ? "generic" : "puzzle-slide");
   value.Set("stateRevision", static_cast<int>(challenge.state_revision));
   value.Set("capturedAt",
             static_cast<double>(challenge.captured_at_ms));
@@ -1646,7 +1741,8 @@ void CaptchaRegistry::EmitEvent(const std::string& type,
   event.Set("challengeId", challenge.id);
   event.Set("targetId", challenge.target_id);
   event.Set("ruleId", challenge.rule_id);
-  event.Set("kind", "puzzle-slide");
+  event.Set("ruleHash", challenge.rule_hash);
+  event.Set("kind", challenge.rule.generic ? "generic" : "puzzle-slide");
   if (!outcome.empty()) {
     event.Set("outcome", outcome);
   }

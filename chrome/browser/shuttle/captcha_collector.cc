@@ -159,10 +159,13 @@ std::string JsonQuote(std::string_view value) {
   return base::GetQuotedJSONString(value);
 }
 
-// The binding as a role -> selector map. Empty selectors are not bound.
+// The binding as a role -> selector map. The rule's role map is authoritative
+// (the puzzle-slide alias expands into it) and `root`/`instruction` come from
+// the binding spec; an empty role list keeps the pre-ITEM-3 candidate list.
 std::map<std::string, std::string> BindingRoles(
     const CaptchaBindingSpec& binding) {
   std::map<std::string, std::string> roles;
+  const bool has_roles = !binding.roles.empty();
   const std::pair<const char*, std::string> candidates[] = {
       {"background", binding.background},
       {"handle", binding.handle},
@@ -171,12 +174,56 @@ std::map<std::string, std::string> BindingRoles(
       {"root", binding.root},
       {"track", binding.track},
   };
+  if (has_roles) {
+    for (const CaptchaRoleBinding& role : binding.roles) {
+      if (!role.selector.empty()) {
+        roles.emplace(role.name, role.selector);
+      }
+    }
+    if (!binding.root.empty()) {
+      roles.emplace("root", binding.root);
+    }
+    if (!binding.instruction.empty()) {
+      roles.emplace("instruction", binding.instruction);
+    }
+    return roles;
+  }
   for (const auto& [name, selector] : candidates) {
     if (!selector.empty()) {
       roles.emplace(name, selector);
     }
   }
   return roles;
+}
+
+// Role metadata (required/kind/all) by name. The pre-ITEM-3 shape (no role
+// list) is the puzzle-slide default: the four legacy roles, all required,
+// handle/track control.
+std::map<std::string, CaptchaRoleBinding> RoleBindings(
+    const CaptchaBindingSpec& binding) {
+  std::map<std::string, CaptchaRoleBinding> out;
+  if (!binding.roles.empty()) {
+    for (const CaptchaRoleBinding& role : binding.roles) {
+      out.emplace(role.name, role);
+    }
+    return out;
+  }
+  const std::pair<const char*, std::string> candidates[] = {
+      {"background", binding.background},
+      {"handle", binding.handle},
+      {"piece", binding.piece},
+      {"track", binding.track},
+  };
+  for (const auto& [name, selector] : candidates) {
+    CaptchaRoleBinding role;
+    role.name = name;
+    role.selector = selector;
+    role.required = true;
+    role.control = std::string_view(name) == "handle" ||
+                   std::string_view(name) == "track";
+    out.emplace(name, role);
+  }
+  return out;
 }
 
 // Selectors are DATA: every one reaches the page as a JSON string literal
@@ -194,6 +241,20 @@ std::string RolesToJson(const std::map<std::string, std::string>& roles) {
   return out + "}";
 }
 
+// The group roles (role map entry `all: true`) as a JSON string array.
+std::string NamesToJson(const std::vector<std::string>& names) {
+  std::string out = "[";
+  bool first = true;
+  for (const std::string& name : names) {
+    if (!first) {
+      out += ",";
+    }
+    first = false;
+    out += JsonQuote(name);
+  }
+  return out + "]";
+}
+
 // ---------------------------------------------------------------- the scripts
 
 // One call: resolve every role, scroll each found element into view ONCE
@@ -206,37 +267,61 @@ constexpr char kMeasureScriptBody[] = R"JS(;
   const out = { vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), roles: {} };
   const found = {};
   for (const name of Object.keys(SEL)) {
+    if ((ALL || []).indexOf(name) >= 0) {
+      // A group role (`all: true`): every match is measured, the box is their
+      // union, and the role is hidden unless every match is painted in view.
+      let list = null;
+      try { list = Array.prototype.slice.call(document.querySelectorAll(SEL[name])); }
+      catch (e) { out.roles[name] = { bad: true }; continue; }
+      if (!list || !list.length) { out.roles[name] = { missing: true }; continue; }
+      found[name] = list;
+      continue;
+    }
     let el = null;
     try { el = document.querySelector(SEL[name]); } catch (e) { out.roles[name] = { bad: true }; continue; }
     if (!el) { out.roles[name] = { missing: true }; continue; }
-    found[name] = el;
+    found[name] = [el];
   }
   if (SCROLL) {
     for (const name of Object.keys(found)) {
-      try { found[name].scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }
-      catch (e) { try { found[name].scrollIntoView(false); } catch (e2) {} }
+      const el = found[name][0];
+      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }
+      catch (e) { try { el.scrollIntoView(false); } catch (e2) {} }
     }
   }
   for (const name of Object.keys(found)) {
-    const el = found[name];
-    const r = el.getBoundingClientRect();
-    const cs = getComputedStyle(el);
-    const box = { x: r.left, y: r.top, width: r.width, height: r.height };
+    const els = found[name];
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    let hidden = false, painted = false;
+    for (const el of els) {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      left = Math.min(left, r.left);
+      top = Math.min(top, r.top);
+      right = Math.max(right, r.left + r.width);
+      bottom = Math.max(bottom, r.top + r.height);
+      const hiddenEl = cs.display === 'none' || cs.visibility === 'hidden' || r.width <= 0 || r.height <= 0;
+      if (hiddenEl) hidden = true; else painted = true;
+    }
+    const box = { x: left, y: top, width: right - left, height: bottom - top };
     const inView = box.x < out.vw && box.y < out.vh && box.x + box.width > 0 && box.y + box.height > 0;
     out.roles[name] = {
       x: box.x, y: box.y, width: box.width, height: box.height,
-      hidden: cs.display === 'none' || cs.visibility === 'hidden' || box.width <= 0 || box.height <= 0 || !inView,
-      painted: cs.display !== 'none' && cs.visibility !== 'hidden' && box.width > 0 && box.height > 0,
-      tag: el.tagName,
-      text: String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+      hidden: hidden || box.width <= 0 || box.height <= 0 || !inView,
+      painted,
+      tag: els.length === 1 ? els[0].tagName : 'GROUP',
+      text: els.length === 1 ? String(els[0].innerText || els[0].textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500) : '',
+      count: els.length,
     };
   }
   return out;
 })())JS";
 
 std::string MeasureScript(const std::map<std::string, std::string>& roles,
+                          const std::vector<std::string>& all_roles,
                           bool scroll) {
   return std::string(kMeasureScriptHead) + RolesToJson(roles) +
+         ";\n  const ALL = " + NamesToJson(all_roles) +
          (scroll ? ";\n  const SCROLL = true" : ";\n  const SCROLL = false") +
          kMeasureScriptBody;
 }
@@ -549,22 +634,30 @@ bool ImageSizeOf(const std::string& bytes, int* width, int* height) {
 // The internal state digest, mirroring Manager collector.js digestRoles():
 // sha256 over `JSON.stringify({v:1, roles:[{role, image, src, geo}...]})`
 // with roles sorted by name (std::map order == JS sort order here) and geo
-// rounded to whole CSS px. Deviation: Manager mixes each role's image `src`
+// rounded to whole CSS px. Only CONTENT roles are ingredients: a control role
+// is a geometry-only affordance (it animates) and must never change the state
+// digest. Deviation: Manager mixes each role's image `src`
 // string into the token; the shared CollectedChallenge API carries no src
 // (only `source`, which is the wire enum), so src is pinned to null. The
 // digest is INTERNAL ONLY and collect/recheck build it identically, so
 // freshness detection is unaffected.
 std::string ComputeDigest(const std::map<std::string, CaptchaBox>& geometry,
-                          const std::map<std::string, std::string>& hashes) {
+                          const std::map<std::string, std::string>& hashes,
+                          const std::vector<std::string>& content_roles) {
+  std::vector<std::string> names = content_roles;
+  std::sort(names.begin(), names.end());
   std::string canonical = "{\"v\":1,\"roles\":[";
   bool first = true;
-  for (const auto& [name, hash] : hashes) {
+  for (const std::string& name : names) {
     if (!first) {
       canonical += ",";
     }
     first = false;
+    const auto hash = hashes.find(name);
     canonical += "{\"role\":" + JsonQuote(name) + ",\"image\":";
-    canonical += hash.empty() ? "null" : JsonQuote(hash);
+    canonical += hash == hashes.end() || hash->second.empty()
+                     ? "null"
+                     : JsonQuote(hash->second);
     canonical += ",\"src\":null,\"geo\":[";
     const auto geo = geometry.find(name);
     if (geo != geometry.end()) {
@@ -815,14 +908,25 @@ class CollectSession final : public FrameReadTask {
   void Start() {
     ArmSessionTimeout();
     roles_ = BindingRoles(binding_);
+    role_bindings_ = RoleBindings(binding_);
+    for (const auto& [name, binding] : role_bindings_) {
+      if (binding.required) {
+        required_roles_.push_back(name);
+      }
+      if (!binding.control) {
+        content_roles_.push_back(name);
+      }
+      if (binding.all) {
+        all_roles_.push_back(name);
+      }
+    }
     if (roles_.empty()) {
       // Manager: 'the binding declares no role selectors' -> bad-selector.
       Finish(base::unexpected(CollectError::kBadSelector));
       return;
     }
-    // The contract's puzzle-slide binding: these four roles are always
-    // required (Manager DEFAULT_REQUIRED_ROLES).
-    for (const char* name : kRequiredRoles) {
+    // Every required role (the puzzle-slide alias: all four) must be bound.
+    for (const std::string& name : required_roles_) {
       if (!roles_.contains(name)) {
         Finish(base::unexpected(CollectError::kCaptureFailed));
         return;
@@ -833,9 +937,6 @@ class CollectSession final : public FrameReadTask {
   }
 
  private:
-  static constexpr const char* kRequiredRoles[] = {"background", "handle",
-                                                   "piece", "track"};
-
   void OnFrameGone() override {
     Finish(base::unexpected(CollectError::kFrameGone));
   }
@@ -851,7 +952,7 @@ class CollectSession final : public FrameReadTask {
       Finish(base::unexpected(CollectError::kFrameGone));
       return;
     }
-    RunScript(MeasureScript(roles_, /*scroll=*/true),
+    RunScript(MeasureScript(roles_, all_roles_, /*scroll=*/true),
               base::BindOnce(&CollectSession::OnMeasured,
                              session_weak_factory_.GetWeakPtr()));
   }
@@ -876,9 +977,10 @@ class CollectSession final : public FrameReadTask {
         return;
       }
     }
-    for (const char* name : kRequiredRoles) {
-      const MeasuredRole& role = measured_.roles[name];
-      if (!role.measured || role.hidden) {
+    for (const std::string& name : required_roles_) {
+      const auto measured = measured_.roles.find(name);
+      if (measured == measured_.roles.end() || !measured->second.measured ||
+          measured->second.hidden) {
         // Manager: missing:<role> / hidden:<role> -> capture-failed.
         Finish(base::unexpected(CollectError::kCaptureFailed));
         return;
@@ -894,8 +996,19 @@ class CollectSession final : public FrameReadTask {
         geometry_.emplace(name, box);
       }
     }
-    for (const char* name : kRequiredRoles) {
-      image_queue_.push_back(name);
+    // Every bound role that is present is captured (a missing optional role is
+    // simply not part of the capture). root/instruction are not picture roles.
+    for (const auto& [name, binding] : role_bindings_) {
+      if (name == "root" || name == "instruction") {
+        continue;
+      }
+      const auto measured = measured_.roles.find(name);
+      if (measured == measured_.roles.end()) {
+        continue;
+      }
+      if (measured->second.measured && !measured->second.hidden) {
+        image_queue_.push_back(name);
+      }
     }
     NextImage();
   }
@@ -906,9 +1019,30 @@ class CollectSession final : public FrameReadTask {
       return;
     }
     const std::string role = image_queue_.front();
+    const auto binding = role_bindings_.find(role);
+    if (binding == role_bindings_.end() || binding->second.all) {
+      // A group role has no single element to read: its union box is shot as
+      // one picture (source "screenshot").
+      ShootBox(geometry_[role],
+               base::BindOnce(&CollectSession::OnShot,
+                              session_weak_factory_.GetWeakPtr(), role));
+      return;
+    }
     RunScript(SourceScript(roles_[role]),
               base::BindOnce(&CollectSession::OnSourced,
                              session_weak_factory_.GetWeakPtr(), role));
+  }
+
+  // True when the role's picture is mandatory: a required role's failure fails
+  // the whole collect, an optional role is dropped from the capture instead.
+  bool RoleRequired(const std::string& role) const {
+    const auto binding = role_bindings_.find(role);
+    return binding != role_bindings_.end() && binding->second.required;
+  }
+
+  void DropImage(const std::string& role) {
+    std::erase(image_queue_, role);
+    NextImage();
   }
 
   void OnSourced(const std::string& role, base::Value value) {
@@ -926,7 +1060,11 @@ class CollectSession final : public FrameReadTask {
       if (b64 && !b64->empty() && source) {
         const std::string* mime = dict->FindString("mime");
         if (!RecordImage(role, *b64, mime ? *mime : std::string(), *source)) {
-          Finish(base::unexpected(CollectError::kCaptureFailed));
+          if (RoleRequired(role)) {
+            Finish(base::unexpected(CollectError::kCaptureFailed));
+            return;
+          }
+          DropImage(role);
           return;
         }
         std::erase(image_queue_, role);
@@ -950,14 +1088,22 @@ class CollectSession final : public FrameReadTask {
       return;
     }
     if (!b64) {
-      // Every queued role is required (contract §1 binding), so one missing
-      // picture fails the whole collect: Manager `no-image:<role>` (a hidden
-      // tab's CopyFromSurface timeout lands here too).
-      Finish(base::unexpected(CollectError::kCaptureFailed));
+      // A required role with no picture fails the whole collect (Manager
+      // `no-image:<role>`; a hidden tab's CopyFromSurface timeout lands here
+      // too). An optional role is simply not captured.
+      if (RoleRequired(role)) {
+        Finish(base::unexpected(CollectError::kCaptureFailed));
+        return;
+      }
+      DropImage(role);
       return;
     }
     if (!RecordImage(role, *b64, "image/png", "screenshot")) {
-      Finish(base::unexpected(CollectError::kCaptureFailed));
+      if (RoleRequired(role)) {
+        Finish(base::unexpected(CollectError::kCaptureFailed));
+        return;
+      }
+      DropImage(role);
       return;
     }
     std::erase(image_queue_, role);
@@ -1000,12 +1146,15 @@ class CollectSession final : public FrameReadTask {
     CollectedChallenge challenge;
     challenge.images = std::move(images_);
     challenge.geometry = std::move(geometry_);
+    challenge.viewport_width = RoundedJsInt(measured_.vw);
+    challenge.viewport_height = RoundedJsInt(measured_.vh);
     const auto instruction = measured_.roles.find("instruction");
     if (instruction != measured_.roles.end() && instruction->second.measured &&
         !instruction->second.text.empty()) {
       challenge.instruction = instruction->second.text;
     }
-    challenge.digest = ComputeDigest(challenge.geometry, hashes_);
+    challenge.digest = ComputeDigest(challenge.geometry, hashes_,
+                                     content_roles_);
     Finish(std::move(challenge));
   }
 
@@ -1036,6 +1185,10 @@ class CollectSession final : public FrameReadTask {
   CollectCallback callback_;
   std::optional<base::expected<CollectedChallenge, CollectError>> pending_;
   std::map<std::string, std::string> roles_;
+  std::map<std::string, CaptchaRoleBinding> role_bindings_;
+  std::vector<std::string> required_roles_;
+  std::vector<std::string> content_roles_;
+  std::vector<std::string> all_roles_;
   MeasuredPage measured_;
   std::vector<std::string> image_queue_;
   std::map<std::string, CaptchaImage> images_;
@@ -1051,9 +1204,9 @@ class CollectSession final : public FrameReadTask {
 // bad-selector -> missing -> hidden -> moved -> image-changed (a dead frame
 // answers frame-gone). A role captured as "screenshot" is re-shot; every
 // other source is re-read in-page only, so a canvas PNG and an earlier
-// screenshot are never compared. Control roles (handle, track: see
-// IsCaptchaControlRole) are geometry-only - their encoded bytes are never
-// compared in either mode. Mirrors Manager collector.js recheck().
+// screenshot are never compared. Control roles (declared kind "control") are
+// geometry-only - their encoded bytes are never compared in either mode.
+// Mirrors Manager collector.js recheck().
 class RecheckSession final : public FrameReadTask {
  public:
   RecheckSession(content::WebContents* contents,
@@ -1074,9 +1227,10 @@ class RecheckSession final : public FrameReadTask {
 
   void Start() {
     ArmSessionTimeout();
+    role_bindings_ = RoleBindings(binding_);
     if (diagnostic_) {
       started_at_ = base::Time::Now();
-      for (const char* name : {"background", "piece", "handle", "track"}) {
+      for (const auto& [name, binding] : role_bindings_) {
         base::DictValue row;
         const auto image = collected_.images.find(name);
         // Source is an internal enum, never a page-provided string.
@@ -1090,8 +1244,8 @@ class RecheckSession final : public FrameReadTask {
                     : "none");
         row.Set("failureStage", "not-captured");
         // null unless a byte comparison actually ran: control roles
-        // (handle/track) are never compared, so their equality stays null.
-        row.Set("control", IsCaptchaControlRole(name));
+        // (declared kind) are never compared, so their equality stays null.
+        row.Set("control", binding.control);
         row.Set("encodedBytesEqual", base::Value());
         row.Set("decodedPixelsEqual", base::Value());
         row.Set("geometryDelta", base::Value());
@@ -1113,7 +1267,7 @@ class RecheckSession final : public FrameReadTask {
       return;
     }
     for (const auto& [name, image] : collected_.images) {
-      if (IsCaptchaControlRole(name)) {
+      if (IsControlRole(name)) {
         continue;  // geometry-only role: nothing to hash or compare
       }
       std::optional<std::string> bytes = DecodeBase64(image.b64);
@@ -1132,6 +1286,13 @@ class RecheckSession final : public FrameReadTask {
   }
 
  private:
+  // The declared role kind (ITEM 3): a control role animates on its own, so
+  // freshness validates its geometry only and never compares its bytes.
+  bool IsControlRole(const std::string& name) const {
+    const auto binding = role_bindings_.find(name);
+    return binding != role_bindings_.end() && binding->second.control;
+  }
+
   void OnFrameGone() override { Finish("frame-gone"); }
 
   void OnTimeout() override {
@@ -1277,12 +1438,12 @@ class RecheckSession final : public FrameReadTask {
       for (const auto& [name, image] : collected_.images) {
         // Control roles animate: they are checked by geometry only, so they
         // never enter the byte-comparison queue (no encodedBytesEqual value).
-        if (!IsCaptchaControlRole(name)) {
+        if (!IsControlRole(name)) {
           image_queue_.push_back(name);
         }
       }
       for (const auto& [name, selector] : roles_) {
-        if (!collected_.images.contains(name) || IsCaptchaControlRole(name)) {
+        if (!collected_.images.contains(name) || IsControlRole(name)) {
           if (auto* row = diagnostics_.FindDict(name)) {
             if (*row->FindString("failureStage") == "pending") {
               row->Set("failureStage", "");
@@ -1340,8 +1501,8 @@ class RecheckSession final : public FrameReadTask {
     }
     for (const auto& [name, image] : collected_.images) {
       // Geometry-only roles: a pulsing handle/track repaint must never make
-      // the plan look stale before any input is sent (IsCaptchaControlRole).
-      if (!IsCaptchaControlRole(name)) {
+      // the plan look stale before any input is sent (declared kind).
+      if (!IsControlRole(name)) {
         image_queue_.push_back(name);
       }
     }
@@ -1537,6 +1698,7 @@ class RecheckSession final : public FrameReadTask {
   base::OnceCallback<void(RecheckResult)> callback_;
   std::optional<RecheckResult> pending_;
   std::map<std::string, std::string> roles_;
+  std::map<std::string, CaptchaRoleBinding> role_bindings_;
   std::map<std::string, std::string> old_hashes_;
   std::map<std::string, CaptchaBox> fresh_boxes_;
   std::vector<std::string> image_queue_;

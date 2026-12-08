@@ -367,6 +367,7 @@ source_set("captcha_rules") {
     "captcha_rules.cc",
     "captcha_rules.h",
   ]
+  deps = [ "//crypto" ]
   public_deps = [ "//base" ]
 }
 

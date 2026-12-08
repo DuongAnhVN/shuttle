@@ -211,6 +211,15 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   Outcome details carry the page origin only, not the full URL. The CAPTCHA tools are gated by a
   `captcha_privileged` flag on their `mcp_tools.cc` entry (one check in `shuttle_service.cc`), so a new CAPTCHA tool
   is never fail-open in multi-profile mode.
+- **Rule types, roles and root sanity (ITEM 3):** `type:"puzzle-slide"` (default) keeps its `binding` and expands to the
+  four legacy roles (background/piece content, handle/track control, all required); `type:"generic"` takes a
+  `roles` map (1..12 names, `selector`/`required`/`kind:content|control`/`all`, at least one content role). The
+  declared kind replaces the handle/track name check in collection, freshness (control roles are geometry-only) and
+  the diagnostic; the internal digest covers content roles only, and the alias' images/geometry/freshness output is
+  unchanged. `all:true` is a group role (union box, screenshot capture, every match must be painted). Root sanity
+  (`html`/`body`/`:root`, > 900x900 px, > 60% of the viewport) is checked at detection and again on every challenge
+  tool call against the stored viewport; a bad root refuses with no input (`root-sanity`). Every challenge event and
+  every Outcome/reset/diagnose/sample reply carries `ruleHash` (sha256 of the canonical rule JSON, first 16 hex).
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

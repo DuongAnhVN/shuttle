@@ -13,6 +13,7 @@
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
+#include "crypto/sha2.h"
 
 namespace shuttle {
 
@@ -243,7 +244,8 @@ bool ParseOneRule(const base::Value& value,
   for (const auto [key, val] : *dict) {
     if (key != "id" && key != "name" && key != "enabled" && key != "match" &&
         key != "detect" && key != "type" && key != "binding" &&
-        key != "success" && key != "failure" && key != "travelMode") {
+        key != "roles" && key != "success" && key != "failure" &&
+        key != "travelMode") {
       return fail(base::StrCat({"unknown key ", key}));
     }
   }
@@ -260,9 +262,11 @@ bool ParseOneRule(const base::Value& value,
   }
   out->enabled = *enabled;
   const std::string* type = dict->FindString("type");
-  if (!type || *type != "puzzle-slide") {
-    return fail("type must be \"puzzle-slide\"");
+  const bool generic = type && *type == "generic";
+  if (type && !generic && *type != "puzzle-slide") {
+    return fail("type is \"puzzle-slide\" or \"generic\"");
   }
+  out->generic = generic;
   if (const std::string* mode = dict->FindString("travelMode")) {
     if (*mode == "ratio") {
       out->travel_direct = false;
@@ -350,37 +354,110 @@ bool ParseOneRule(const base::Value& value,
     out->detect.require_visible = *visible;
   }
 
+  // Roles: the puzzle-slide binding is the alias that expands to the four
+  // legacy roles; a generic rule carries the role map directly (ITEM 3 wire).
+  const base::DictValue* roles = dict->FindDict("roles");
   const base::DictValue* binding = dict->FindDict("binding");
-  if (!binding) {
-    return fail("binding is required");
+  if (dict->Find("roles") && !roles) {
+    return fail("roles must be an object");
   }
-  for (const auto [key, val] : *binding) {
-    if (key != "background" && key != "piece" && key != "handle" &&
-        key != "track" && key != "instruction") {
-      return fail(base::StrCat({"binding: unknown key ", key}));
-    }
+  if (dict->Find("binding") && !binding) {
+    return fail("binding must be an object");
   }
-  struct {
-    const char* key;
-    std::string CaptchaBinding::*dest;
-  } kBindingRoles[] = {
-      {"background", &CaptchaBinding::background},
-      {"piece", &CaptchaBinding::piece},
-      {"handle", &CaptchaBinding::handle},
-      {"track", &CaptchaBinding::track},
-  };
-  for (const auto& role : kBindingRoles) {
-    const std::string* selector = binding->FindString(role.key);
-    if (!selector || !IsValidSelector(*selector)) {
-      return fail(base::StrCat({"binding.", role.key, ": bad selector"}));
+  if (generic) {
+    if (binding) {
+      return fail("generic rules take roles, not binding");
     }
-    out->binding.*(role.dest) = *selector;
-  }
-  if (const std::string* instruction = binding->FindString("instruction")) {
-    if (!IsValidSelector(*instruction)) {
-      return fail("binding.instruction: bad selector");
+    if (!roles) {
+      return fail("roles is required for generic rules");
     }
-    out->binding.instruction = *instruction;
+    if (roles->empty() || roles->size() > kMaxCaptchaRoles) {
+      return fail("roles takes 1..12 entries");
+    }
+    for (const auto [name, spec_value] : *roles) {
+      if (!IsValidCaptchaRoleName(name)) {
+        return fail(base::StrCat({"roles: bad role name ", name}));
+      }
+      const base::DictValue* spec = spec_value.GetIfDict();
+      if (!spec) {
+        return fail(base::StrCat({"roles.", name, " is an object"}));
+      }
+      for (const auto [key, value] : *spec) {
+        if (key != "selector" && key != "required" && key != "kind" &&
+            key != "all") {
+          return fail(base::StrCat({"roles.", name, ": unknown key ", key}));
+        }
+      }
+      const std::string* selector = spec->FindString("selector");
+      if (!selector || !IsValidActionSelector(*selector,
+                                              kMaxCaptchaRoleSelectorLen)) {
+        return fail(base::StrCat({"roles.", name,
+                                  ".selector needs 1..512 data chars"}));
+      }
+      CaptchaRoleSpec role;
+      role.name = name;
+      role.selector = *selector;
+      role.required = spec->FindBool("required").value_or(false);
+      role.all = spec->FindBool("all").value_or(false);
+      if (const std::string* kind = spec->FindString("kind")) {
+        if (*kind == "control") {
+          role.control = true;
+        } else if (*kind != "content") {
+          return fail(base::StrCat({"roles.", name,
+                                    ".kind is content or control"}));
+        }
+      }
+      out->roles.push_back(std::move(role));
+    }
+    if (!CaptchaRuleHasContentRole(*out)) {
+      return fail("roles needs at least one content role");
+    }
+  } else {
+    if (roles) {
+      return fail("puzzle-slide rules take binding, not roles");
+    }
+    if (!binding) {
+      return fail("binding is required");
+    }
+    for (const auto [key, val] : *binding) {
+      if (key != "background" && key != "piece" && key != "handle" &&
+          key != "track" && key != "instruction") {
+        return fail(base::StrCat({"binding: unknown key ", key}));
+      }
+    }
+    struct {
+      const char* key;
+      std::string CaptchaBinding::*dest;
+    } kBindingRoles[] = {
+        {"background", &CaptchaBinding::background},
+        {"piece", &CaptchaBinding::piece},
+        {"handle", &CaptchaBinding::handle},
+        {"track", &CaptchaBinding::track},
+    };
+    for (const auto& role : kBindingRoles) {
+      const std::string* selector = binding->FindString(role.key);
+      if (!selector || !IsValidSelector(*selector)) {
+        return fail(base::StrCat({"binding.", role.key, ": bad selector"}));
+      }
+      out->binding.*(role.dest) = *selector;
+    }
+    if (const std::string* instruction = binding->FindString("instruction")) {
+      if (!IsValidSelector(*instruction)) {
+        return fail("binding.instruction: bad selector");
+      }
+      out->binding.instruction = *instruction;
+    }
+    // The alias expansion: identity with the pre-ITEM-3 four roles (all
+    // required, handle/track control), so collection, digest and freshness are
+    // unchanged.
+    for (const auto& role : kBindingRoles) {
+      CaptchaRoleSpec expanded;
+      expanded.name = role.key;
+      expanded.selector = out->binding.*(role.dest);
+      expanded.required = true;  // Manager DEFAULT_REQUIRED_ROLES
+      expanded.control = IsCaptchaControlRole(role.key);
+      out->roles.push_back(std::move(expanded));
+    }
   }
 
   if (const base::DictValue* success = dict->FindDict("success")) {
@@ -408,6 +485,24 @@ base::ListValue ToStringList(const std::vector<std::string>& values) {
   return list;
 }
 
+// The short code the puzzle-slide widget key and missing markers have always
+// used (bg/pc/hd/tr); a generic role keeps its own name.
+std::string LegacyRoleCode(std::string_view name) {
+  if (name == "background") {
+    return "bg";
+  }
+  if (name == "piece") {
+    return "pc";
+  }
+  if (name == "handle") {
+    return "hd";
+  }
+  if (name == "track") {
+    return "tr";
+  }
+  return std::string(name);
+}
+
 }  // namespace
 
 // Chromium style: classes with non-trivial members declared in a header get
@@ -433,6 +528,13 @@ CaptchaBinding& CaptchaBinding::operator=(const CaptchaBinding&) = default;
 CaptchaBinding::CaptchaBinding(CaptchaBinding&&) = default;
 CaptchaBinding& CaptchaBinding::operator=(CaptchaBinding&&) = default;
 CaptchaBinding::~CaptchaBinding() = default;
+
+CaptchaRoleSpec::CaptchaRoleSpec() = default;
+CaptchaRoleSpec::CaptchaRoleSpec(const CaptchaRoleSpec&) = default;
+CaptchaRoleSpec& CaptchaRoleSpec::operator=(const CaptchaRoleSpec&) = default;
+CaptchaRoleSpec::CaptchaRoleSpec(CaptchaRoleSpec&&) = default;
+CaptchaRoleSpec& CaptchaRoleSpec::operator=(CaptchaRoleSpec&&) = default;
+CaptchaRoleSpec::~CaptchaRoleSpec() = default;
 
 CaptchaMarkerRule::CaptchaMarkerRule() = default;
 CaptchaMarkerRule::CaptchaMarkerRule(const CaptchaMarkerRule&) = default;
@@ -605,16 +707,32 @@ std::string SerializeCaptchaRules(const std::vector<CaptchaRule>& rules) {
                ToStringList(rule.detect.excluded_selectors));
     detect.Set("requireVisible", rule.detect.require_visible);
     dict.Set("detect", std::move(detect));
-    dict.Set("type", "puzzle-slide");
-    base::DictValue binding;
-    binding.Set("background", rule.binding.background);
-    binding.Set("piece", rule.binding.piece);
-    binding.Set("handle", rule.binding.handle);
-    binding.Set("track", rule.binding.track);
-    if (!rule.binding.instruction.empty()) {
-      binding.Set("instruction", rule.binding.instruction);
+    dict.Set("type", rule.generic ? "generic" : "puzzle-slide");
+    if (rule.generic) {
+      // The generic wire form: the role map is the rule's identity. A
+      // puzzle-slide rule keeps serializing its binding (unchanged), so the
+      // snapshot identity of existing rules survives the upgrade.
+      base::DictValue roles;
+      for (const CaptchaRoleSpec& role : rule.roles) {
+        base::DictValue entry;
+        entry.Set("selector", role.selector);
+        entry.Set("required", role.required);
+        entry.Set("kind", role.control ? "control" : "content");
+        entry.Set("all", role.all);
+        roles.Set(role.name, std::move(entry));
+      }
+      dict.Set("roles", std::move(roles));
+    } else {
+      base::DictValue binding;
+      binding.Set("background", rule.binding.background);
+      binding.Set("piece", rule.binding.piece);
+      binding.Set("handle", rule.binding.handle);
+      binding.Set("track", rule.binding.track);
+      if (!rule.binding.instruction.empty()) {
+        binding.Set("instruction", rule.binding.instruction);
+      }
+      dict.Set("binding", std::move(binding));
     }
-    dict.Set("binding", std::move(binding));
     if (rule.has_success) {
       base::DictValue success;
       if (!rule.success.text.empty()) {
@@ -650,6 +768,80 @@ std::string CanonicalRuleJson(const CaptchaRule& rule) {
   return SerializeCaptchaRules(std::vector<CaptchaRule>{rule});
 }
 
+bool IsValidCaptchaRoleName(std::string_view name) {
+  if (name.empty() || name.size() > kMaxCaptchaRoleNameLen) {
+    return false;
+  }
+  const char first = name.front();
+  if (!(first >= 'a' && first <= 'z')) {
+    return false;
+  }
+  for (char c : name) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+          c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const CaptchaRoleSpec* FindCaptchaRole(const CaptchaRule& rule,
+                                       std::string_view name) {
+  for (const CaptchaRoleSpec& role : rule.roles) {
+    if (role.name == name) {
+      return &role;
+    }
+  }
+  return nullptr;
+}
+
+bool CaptchaRuleHasContentRole(const CaptchaRule& rule) {
+  for (const CaptchaRoleSpec& role : rule.roles) {
+    if (!role.control) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CaptchaRootSanityOk(std::string_view root_selector,
+                         double x,
+                         double y,
+                         double width,
+                         double height,
+                         double viewport_width,
+                         double viewport_height) {
+  std::string selector;
+  base::TrimWhitespaceASCII(root_selector, base::TRIM_ALL, &selector);
+  selector = base::ToLowerASCII(selector);
+  if (selector == "html" || selector == "body" || selector == ":root") {
+    return false;  // the page itself, not a widget
+  }
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) ||
+      !std::isfinite(height) || width <= 0.0 || height <= 0.0) {
+    return false;  // no layout: nothing to click or drag in
+  }
+  if (width > kMaxCaptchaRootPx || height > kMaxCaptchaRootPx) {
+    return false;
+  }
+  if (std::isfinite(viewport_width) && viewport_width > 0.0 &&
+      width > viewport_width * kMaxCaptchaRootViewportFraction) {
+    return false;
+  }
+  if (std::isfinite(viewport_height) && viewport_height > 0.0 &&
+      height > viewport_height * kMaxCaptchaRootViewportFraction) {
+    return false;
+  }
+  return true;
+}
+
+std::string CaptchaRuleHash(const CaptchaRule& rule) {
+  const std::string digest =
+      crypto::SHA256HashString(CanonicalRuleJson(rule));
+  const std::string hex = base::HexEncodeLower(digest);
+  return hex.substr(0, 16);
+}
+
 std::string CaptchaCheckSpecJson(
     const std::vector<const CaptchaRule*>& rules) {
   base::ListValue list;
@@ -660,13 +852,20 @@ std::string CaptchaCheckSpecJson(
     dict.Set("req", ToStringList(rule->detect.required_selectors));
     dict.Set("exc", ToStringList(rule->detect.excluded_selectors));
     dict.Set("vis", rule->detect.require_visible);
-    base::DictValue binding;
-    binding.Set("background", rule->binding.background);
-    binding.Set("piece", rule->binding.piece);
-    binding.Set("handle", rule->binding.handle);
-    binding.Set("track", rule->binding.track);
-    binding.Set("instruction", rule->binding.instruction);
-    dict.Set("b", std::move(binding));
+    // The role list the check script runs. `c` is the legacy short code the
+    // puzzle-slide widget key and missing markers have always used (bg/pc/hd/
+    // tr), so the alias keeps producing byte-identical output; a generic role
+    // uses its own name.
+    base::ListValue roles;
+    for (const CaptchaRoleSpec& role : rule->roles) {
+      base::DictValue entry;
+      entry.Set("n", rule->generic ? role.name : LegacyRoleCode(role.name));
+      entry.Set("s", role.selector);
+      entry.Set("r", role.required);
+      entry.Set("a", role.all);
+      roles.Append(std::move(entry));
+    }
+    dict.Set("roles", std::move(roles));
     list.Append(std::move(dict));
   }
   return base::WriteJson(list).value_or("[]");

@@ -39,7 +39,32 @@ inline constexpr size_t kMaxCaptchaTextLen = 200;
 // 1.3 s while the background and piece stay byte-stable. A freshness recheck
 // therefore still validates their selector, presence, visibility and geometry
 // (a > 1 CSS px move is stale), but never compares their encoded bytes.
+// Superseded by the declared kind on each role (CaptchaRoleSpec::control); a
+// rule's kind is authoritative, this name mapping is only the puzzle-slide
+// alias expansion.
 bool IsCaptchaControlRole(std::string_view role);
+
+// One role of a rule (ITEM 3 wire: roles.<name>{selector, required?, kind?,
+// all?}). `control` is kind "control": geometry-only for freshness, excluded
+// from the state digest. `all` means the selector is a group: every match must
+// be present/visible and the role's box is the union of the matches.
+struct CaptchaRoleSpec {
+  CaptchaRoleSpec();
+  CaptchaRoleSpec(const CaptchaRoleSpec&);
+  CaptchaRoleSpec& operator=(const CaptchaRoleSpec&);
+  CaptchaRoleSpec(CaptchaRoleSpec&&);
+  CaptchaRoleSpec& operator=(CaptchaRoleSpec&&);
+  ~CaptchaRoleSpec();
+  std::string name;
+  std::string selector;
+  bool required = false;
+  bool control = false;
+  bool all = false;
+};
+
+inline constexpr size_t kMaxCaptchaRoles = 12;
+inline constexpr size_t kMaxCaptchaRoleNameLen = 32;  // [a-z][a-z0-9_-]{0,31}
+inline constexpr size_t kMaxCaptchaRoleSelectorLen = 512;
 
 // One page/frame URL selector: hosts (exact or "*." suffix) and optional
 // path prefixes. At least one host (contract: hosts is 1..8).
@@ -122,6 +147,12 @@ struct CaptchaRule {
   std::string id;
   std::string name;
   bool enabled = true;
+  // type: false = "puzzle-slide" (the default and the only type before ITEM 3),
+  // true = "generic". Both carry `roles`: puzzle-slide expands its binding to
+  // background/piece (content) and handle/track (control), every one required,
+  // so no downstream path special-cases the type.
+  bool generic = false;
+  std::vector<CaptchaRoleSpec> roles;
   bool has_page = false;
   CaptchaUrlMatch page;
   bool has_frame = false;
@@ -141,6 +172,35 @@ struct CaptchaRule {
 // Whether `pattern` matches `host` (both already lowercase; the pattern is an
 // exact host or a "*." suffix of one label or more).
 bool CaptchaHostMatches(std::string_view pattern, std::string_view host);
+
+// A role name of the generic wire format: ^[a-z][a-z0-9_-]{0,31}$.
+bool IsValidCaptchaRoleName(std::string_view name);
+
+// The role of `rule` named `name`, or null.
+const CaptchaRoleSpec* FindCaptchaRole(const CaptchaRule& rule,
+                                       std::string_view name);
+
+// Whether `rule` has at least one content role (the wire's minimum).
+bool CaptchaRuleHasContentRole(const CaptchaRule& rule);
+
+// Root sanity (ITEM 3): a detected widget root must be a real container, not
+// the page. False (refuse, no input) when the selector is html/body/:root
+// (case-insensitive) or the root's rect exceeds 900x900 CSS px, or 60% of the
+// viewport in either axis. A non-positive viewport skips the percentage checks
+// (the 900 px bound still applies).
+bool CaptchaRootSanityOk(std::string_view root_selector,
+                         double x,
+                         double y,
+                         double width,
+                         double height,
+                         double viewport_width,
+                         double viewport_height);
+inline constexpr double kMaxCaptchaRootPx = 900.0;
+inline constexpr double kMaxCaptchaRootViewportFraction = 0.6;
+
+// sha256 of CanonicalRuleJson(rule), lowercase hex, first 16 chars: the
+// challenge's rule identity for events and outcomes.
+std::string CaptchaRuleHash(const CaptchaRule& rule);
 
 // Whether any host of `match` hits `host` and (when path_prefixes is non-
 // empty) `path` starts with one of its prefixes. Empty path_prefixes = any
@@ -175,7 +235,12 @@ struct CaptchaRulesError {
 //  - rules: array of 0..32 objects; the serialized snapshot <= 64 KB;
 //  - every unknown key rejected; id/name/match/detect/binding/success/
 //    failure/type validated as documented in captcha-contract.md;
-//  - selectors are data: <=200 chars, no control characters, no NUL.
+//  - type is "puzzle-slide" (default) or "generic"; puzzle-slide keeps its
+//    binding{background,piece,handle,track,instruction?} and expands to the
+//    four legacy roles, generic takes roles{<name>:{selector,required?,kind?,
+//    all?}} (1..12 names, at least one content role);
+//  - selectors are data: <=200 chars (binding) / <=512 (roles), no control
+//    characters, no NUL.
 // On false, `errors` carries the per-rule problems (never empty).
 bool ParseCaptchaRules(const base::DictValue& args,
                        int* revision,

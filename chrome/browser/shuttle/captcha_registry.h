@@ -189,6 +189,7 @@ class CaptchaRegistry {
     std::string frame_key;             // child_id:routing_id at discovery
     std::string rule_id;
     CaptchaRule rule;                  // snapshot copy (binding, verify)
+    std::string rule_hash;             // CaptchaRuleHash(rule), ITEM 3
     std::string state = "detected";    // see the header of this file
     int64_t state_revision = 0;
     std::string widget_key;            // cheap DOM identity from the check

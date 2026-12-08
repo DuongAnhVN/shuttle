@@ -146,9 +146,12 @@ std::string JsonQuote(std::string_view value) {
 }
 
 // The predicate list as the page script consumes it: [{k, v?}], every value a
-// JSON string literal (data, never code).
+// JSON string literal (data, never code). A kContentChanged value is a ROLE
+// NAME resolved through the spec's role map (an unknown role yields an empty
+// selector, which the page reports as unavailable -> inert).
 std::string PredicatesJson(
-    const std::vector<CaptchaVerifyPredicate>& predicates) {
+    const std::vector<CaptchaVerifyPredicate>& predicates,
+    const std::map<std::string, std::string>& role_selectors) {
   std::string out = "[";
   bool first = true;
   for (const CaptchaVerifyPredicate& predicate : predicates) {
@@ -178,10 +181,13 @@ std::string PredicatesJson(
       case CaptchaPredicateKind::kUrlChanged:
         key = "urlChanged";
         break;
-      case CaptchaPredicateKind::kContentChanged:
+      case CaptchaPredicateKind::kContentChanged: {
         key = "content";
-        value = predicate.value;
+        const auto selector = role_selectors.find(predicate.value);
+        value = selector != role_selectors.end() ? selector->second
+                                                 : std::string();
         break;
+      }
     }
     out += std::string("{\"k\":") + JsonQuote(key);
     if (predicate.kind != CaptchaPredicateKind::kUrlChanged) {
@@ -211,8 +217,10 @@ bool CoordsOk(double x, double y) {
 // beyond the origin (the outcome detail used to carry the whole URL).
 std::string BuildVerifyScript(const CaptchaVerifySpec& verify) {
   const std::string conditions =
-      std::string("{\"success\":") + PredicatesJson(verify.success) +
-      ",\"failure\":" + PredicatesJson(verify.failure) + "}";
+      std::string("{\"success\":") +
+      PredicatesJson(verify.success, verify.role_selectors) +
+      ",\"failure\":" +
+      PredicatesJson(verify.failure, verify.role_selectors) + "}";
   return "(() => { /*captcha-verify*/\n  const V = " + conditions + R"JS(;
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').toLowerCase();
   const text = norm(document.body ? document.body.innerText : '').slice(0, 40000);

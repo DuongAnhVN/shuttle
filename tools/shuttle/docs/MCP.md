@@ -253,25 +253,46 @@ Rules are Manager-owned: the browser holds the last applied snapshot in memory o
 policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the browser.
 
 - **`set-captcha-rules {revision, rules}`**: replaces the whole snapshot atomically. Strict parser: ids
-  `^[a-z0-9][a-z0-9-]{0,62}$`, ≤ 32 rules, ≤ 64 KB JSON, `type: "puzzle-slide"` only, hosts exact or `*.` suffixes
+  `^[a-z0-9][a-z0-9-]{0,62}$`, ≤ 32 rules, ≤ 64 KB JSON, hosts exact or `*.` suffixes
   (no scheme/port/path), path prefixes start with `/`, selectors are ≤ 200 chars of pure data (no control characters;
   they reach the page only as JSON string literals inside `querySelector` in `try/catch`, never as code — a rule has
   no JavaScript field anywhere), unknown keys rejected. Invalid → `{ok:false, error:"invalid-rules",
   details:[{ruleId?,error}]}` and the old snapshot stays. A lower revision than applied → `stale-revision` unless the
   revision less than or equal to the applied revision with different content → `stale-revision`. Success:
   `{ok:true, revision, applied}`. Replacing retires challenges whose rule vanished.
+- **Rule types and roles (ITEM 3)**: `type: "puzzle-slide"` (the default) keeps `binding:{background, piece, handle,
+  track, instruction?}` exactly and **expands** to roles `background`/`piece` (kind `content`) and `handle`/`track`
+  (kind `control`), all required, `all:false` — the canonical JSON of the alias is unchanged, so existing snapshots,
+  revision idempotence and rule hashes survive the upgrade. `type: "generic"` takes `roles: {<name>: {selector
+  (1..512 data chars), required? (default false), kind? "content"|"control" (default content), all? (default false)}}`
+  with 1..12 names matching `^[a-z][a-z0-9_-]{0,31}$` and at least one content role; roles and binding never mix.
+  The declared kind replaces the old handle/track name check everywhere: a `control` role is geometry-only for
+  freshness (its pulsing bytes never make a plan stale) and is excluded from the internal state digest, which covers
+  content roles only. `all:true` means the selector is a group: detection requires every match present and painted
+  (the key uses the first match plus the count), measurement uses the union box, and the group is captured as that
+  union's screenshot. `puzzle-slide` output (images, geometry, freshness) is byte-for-byte unchanged; only the
+  internal digest formula drops control roles as specified.
+- **Root sanity (ITEM 3)**: evaluated in the detection check and again on every challenge tool call (the capture
+  stores the viewport). A `detect.root` that resolves to `html`/`body`/`:root`, or whose rect exceeds 900×900 CSS px
+  or 60% of the viewport in either axis, is refused with no input (`root-sanity`): detection never opens a challenge
+  for it, a stored capture that fails the re-check is retired, and `solve`/`sample`/`finish`/`reset`/`diagnose`
+  answer `root-sanity`. `cancel` still works (it must be able to release), and `get-captcha-challenge` stays a pure
+  stored read.
 - **`get-captcha-rules {}`**: `{revision, applied, enabledCount, lastError?}`.
 - **`probe-captcha {targetId}`**: one detection pass, detect only: `{targetId, frames:[{url, ruleId?,
-  state:"none"|"candidate"|"ready"|"excluded", missing?}]}`. The URL gate (rule page/frame hosts and path prefixes)
+  state:"none"|"candidate"|"ready"|"excluded", missing?}]}` (hence `root-sanity`/`missing-<role>`/`hidden-<role>` in
+  `missing`). The URL gate (rule page/frame hosts and path prefixes)
   runs in the browser; the in-frame check reads root/required/excluded/visibility/image-loaded there.
 - **`wait-captcha-events {cursor?, waitMs? 0..30000, default 20000}`**: long-poll of the browser's event ring (256
   kept): `{events:[{seq, at, type: "challenge-ready"|"challenge-gone"|"solve-started"|"solve-finished", challengeId,
-  targetId, ruleId, kind:"puzzle-slide", outcome?, reason?}], cursor, bootId, dropped?}`. `cursor` is the last `seq`
+  targetId, ruleId, ruleHash, kind:"puzzle-slide"|"generic", outcome?, reason?}], cursor, bootId, dropped?}`. `cursor`
+  is the last `seq`
   returned. `bootId` identifies this browser process and remains stable; `dropped` counts events missed for that cursor.
   Events never carry images, solutions or keys.
 - **`get-captcha-challenge {challengeId}`**: the captured state of one live challenge: `{challengeId, targetId,
-  ruleId, type:"puzzle-slide", stateRevision, capturedAt, images:{role:{mime,b64,width,height,source}},
-  instruction|null, geometry:{role:{x,y,width,height}} (CSS px in the frame viewport at capture), frameUrl}`. Missing
+  ruleId, ruleHash, type:"puzzle-slide"|"generic", stateRevision, capturedAt, images:{role:{mime,b64,width,height,
+  source}}, instruction|null, geometry:{role:{x,y,width,height}} (CSS px in the frame viewport at capture), frameUrl}`.
+  Missing
   and gone challenges are tool errors whose text starts `challenge-not-found: ` or `challenge-gone: `; capturing is
   likewise a tool error. Only this tool returns images; the internal state
   digest never leaves the browser.
@@ -294,7 +315,9 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   predicates are all inert answers `unconfirmed/verify-ambiguous` (never `rejected`); an unreadable baseline answers
   `unconfirmed/verify-baseline-failed`. `contentChanged` compares a bounded element signature (canvas `toDataURL`
   length + a 64-char tail, size-capped; a tainted canvas falls back to its pixel dimensions; `img` to src length and
-  natural size; other elements to their innerHTML length). Outcome details carry the page ORIGIN only, never the full
+  natural size; other elements to their innerHTML length). Every Outcome carries `ruleHash` (sha256 of the rule's
+  canonical JSON, first 16 lowercase hex chars) next to the challenge's other fields; outcome details carry the page
+  ORIGIN only, never the full
   URL.
 - **`sample-captcha-trajectory {challengeId, stateRevision, limitPx?, stepPx?, stopProportion?}`**: the measured flow
   for widgets whose piece does not move linearly with the handle (Shopee: 80 px of slider turned a 48×48 piece at
@@ -302,7 +325,7 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   recheck are the solve's (an older revision or a changed capture answers `stale` with **no input sent**); then the
   browser presses the handle centre with trusted input, settles ~150 ms, moves in `stepPx` increments (default 3,
   1..50) up to `limitPx` (default and cap `min(track.width − handle.width, 0.85·background.width)`, 1..1200), waits
-  ~20 ms per step and reads the piece after every step: `{challengeId, pressed:true, samples:[{px,
+  ~20 ms per step and reads the piece after every step: `{challengeId, ruleHash, pressed:true, samples:[{px,
   pieceCenter:{proportionX, proportionY}, rotationDeg}], lastPx, limitPx, stoppedBy:"limit"|"stopProportion"}`
   (proportions relative to the captured background box, rounded to 1e-4; `rotationDeg` is the piece's inline
   `rotate()`, else 0). With `stopProportion` (0..1) the sweep is the vendor's: once a sample's `proportionX` reaches
@@ -332,12 +355,13 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   The element centre is clicked through the same trusted-input path as the drag (offset/zoom mapping, move → press →
   release 60 ms later, **never** a drag; the button is always released). `missing`/`hidden`/`offscreen` controls send
   no input and answer `click-failed: <slug>`. Then the stored background image bytes are polled for up to `waitMs`
-  while the **detector** recollects on its own (500 ms/2 s cadence): `{challengeId, clicked:true, changed:true|false,
-  waitedMs}`. `changed:true` also when the challenge retired during the wait (the widget re-mounted, so the old capture
+  while the **detector** recollects on its own (500 ms/2 s cadence): `{challengeId, ruleHash, clicked:true, changed:
+  true|false, waitedMs}`. `changed:true` also when the challenge retired during the wait (the widget re-mounted, so the
+  old capture
   is stale by definition). No events, no status/revision change, no collection is started by this tool, and no image,
   hash, selector or URL is returned.
 - **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl included), answers the running
-  solve `error/cancelled`, unlocks the tab: `{ok:true, state}`.
+  solve `error/cancelled`, unlocks the tab: `{ok:true, state, ruleHash}`.
 - **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual
   `RecheckChallenge` source/screenshot paths (`scroll=false`). Does not collect, solve, send input, change challenge
   status/revision or emit events. The request-time detector hook is skipped. Production recheck stays fail-fast;
@@ -355,7 +379,8 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   bytes using the existing internal SHA comparison, not visual equivalence. No images, base64, hashes, selectors, URLs,
   page errors or credentials are returned. `decodedPixelsComparison:"not-comparable"` explicitly means no decoded
   comparison was attempted: the bounded probe reuses the encoded recheck rather than adding general image decoding.
-  Also returns snapshot `stateRevision`, `capturedAtMs`, request `startedAtMs`/`finishedAtMs`, completion-time
+  Also returns snapshot `stateRevision`, `ruleHash`, `capturedAtMs`, request `startedAtMs`/`finishedAtMs`,
+  completion-time
   `captureAgeMs`, `fresh`, `reason`, and `acted:false`. At most two calls browser-wide, each with the existing 10 s
   recheck deadline and document/tab lifetime guards. Refuses busy/capturing, absent capture, or invalid target/frame.
   Concurrent detector activity may independently replace/retire the snapshot; the diagnostic compares its copied

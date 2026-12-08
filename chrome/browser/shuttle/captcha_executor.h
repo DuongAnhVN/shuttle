@@ -6,6 +6,7 @@
 #define CHROME_BROWSER_SHUTTLE_CAPTCHA_EXECUTOR_H_
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -101,14 +102,17 @@ struct CaptchaVerifyPredicate {
   std::string value;
 };
 
-// The rule's verdict conditions as predicates (contract §1 `success` /
-// `failure` are the aliases that still parse: selector -> appear, text ->
-// textAppears, url -> urlContains). TRANSITION semantics: the baseline is read
-// just before the gesture's first press; a predicate already true at the
-// baseline is INERT for that attempt (reported as "baseline-true", it can never
-// produce a verdict). A spec whose predicates are all inert answers
-// unconfirmed/verify-ambiguous, never rejected. An empty spec means "no
-// verify": unconfirmed/no-verify, as before.
+// A verdict predicate spec: the two predicate lists plus the rule's role map
+// (role name -> selector), which resolves a kContentChanged predicate's value
+// (ITEM 3 point 5: the predicate names a role, the map finds its selector).
+//
+// TRANSITION semantics (ITEM 2): the baseline is read just before the
+// gesture's first press; a predicate already true at the baseline is INERT for
+// that attempt (reported as "baseline-true", it can never produce a verdict).
+// A spec whose predicates are all inert answers unconfirmed/verify-ambiguous,
+// never rejected. An empty spec means "no verify": unconfirmed/no-verify, as
+// before. The wire's `success`/`failure` markers stay the aliases (selector ->
+// appear, text -> textAppears, url -> urlContains).
 struct CaptchaVerifySpec {
   CaptchaVerifySpec();
   CaptchaVerifySpec(const CaptchaVerifySpec&);
@@ -118,6 +122,7 @@ struct CaptchaVerifySpec {
   ~CaptchaVerifySpec();
   std::vector<CaptchaVerifyPredicate> success;
   std::vector<CaptchaVerifyPredicate> failure;
+  std::map<std::string, std::string> role_selectors;
   bool empty() const { return success.empty() && failure.empty(); }
 };
 
