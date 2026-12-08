@@ -1220,7 +1220,13 @@ class RecheckSession final : public FrameReadTask {
         collected_(std::move(collected)),
         callback_(std::move(callback)),
         diagnostic_(diagnostic),
-        document_(frame->GetWeakDocumentPtr()) {}
+        document_(frame->GetWeakDocumentPtr()) {
+    for (const auto& [name, binding] : binding_.roles) {
+      if (binding.all) {
+        all_roles_.push_back(name);
+      }
+    }
+  }
 
   RecheckSession(const RecheckSession&) = delete;
   RecheckSession& operator=(const RecheckSession&) = delete;
@@ -1700,6 +1706,7 @@ class RecheckSession final : public FrameReadTask {
   std::map<std::string, std::string> roles_;
   std::map<std::string, CaptchaRoleBinding> role_bindings_;
   std::map<std::string, std::string> old_hashes_;
+  std::vector<std::string> all_roles_;
   std::map<std::string, CaptchaBox> fresh_boxes_;
   std::vector<std::string> image_queue_;
   bool done_ = false;
