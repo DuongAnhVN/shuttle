@@ -10,6 +10,7 @@
 
 #include "base/json/json_writer.h"
 #include "base/json/string_escape.h"
+#include "base/strings/escape.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
@@ -382,7 +383,8 @@ bool ParseOneRule(const base::Value& value,
       if (!spec) {
         return fail(base::StrCat({"roles.", name, " is an object"}));
       }
-      for (const auto [key, value] : *spec) {
+      for (const auto& entry : *spec) {
+        const std::string& key = entry.first;
         if (key != "selector" && key != "required" && key != "kind" &&
             key != "all") {
           return fail(base::StrCat({"roles.", name, ": unknown key ", key}));
@@ -838,7 +840,7 @@ bool CaptchaRootSanityOk(std::string_view root_selector,
 std::string CaptchaRuleHash(const CaptchaRule& rule) {
   const std::string digest =
       crypto::SHA256HashString(CanonicalRuleJson(rule));
-  const std::string hex = base::HexEncodeLower(digest);
+  const std::string hex = base::HexEncode(digest);
   return hex.substr(0, 16);
 }
 
