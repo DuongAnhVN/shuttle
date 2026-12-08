@@ -1374,7 +1374,7 @@ class RecheckSession final : public FrameReadTask {
       Finish("frame-gone");
       return;
     }
-    RunScript(MeasureScript(roles_, /*scroll=*/false),
+    RunScript(MeasureScript(roles_, all_roles_, /*scroll=*/false),
               base::BindOnce(&RecheckSession::OnMeasured,
                              session_weak_factory_.GetWeakPtr()));
   }
