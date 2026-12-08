@@ -334,6 +334,7 @@ class CaptchaRegistry {
   void OnProgramResult(base::WeakPtr<Challenge> challenge,
                        uint64_t attempt,
                        std::string caller_class,
+                       std::string tool,
                        CaptchaExecResult result);
   void OnProgramSafetyTimeout(base::WeakPtr<Challenge> challenge,
                               uint64_t attempt);
