@@ -637,6 +637,9 @@ void CaptchaExecutor::StartMappedGesture() {
       }
       StartGesture();
       return;
+    case Mode::kProgram:
+      ReadProgramFrame();
+      return;
   }
 }
 

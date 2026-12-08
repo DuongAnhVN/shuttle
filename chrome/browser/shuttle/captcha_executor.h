@@ -17,7 +17,9 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/shuttle/captcha_collector.h"
 #include "chrome/browser/shuttle/captcha_rules.h"
+#include "base/types/expected.h"
 #include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/web_contents_observer.h"
 
@@ -376,6 +378,7 @@ class CaptchaExecutor final : public content::WebContentsObserver {
                      base::expected<std::vector<CaptchaElementRef>,
                                     CollectError> result);
   void FinishProgramEnd();
+  void StartProgramSchedule();
   void ScheduleNextAction();
   void PostPendingResult();
 
