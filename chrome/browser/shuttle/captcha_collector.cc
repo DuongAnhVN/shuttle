@@ -1221,9 +1221,9 @@ class RecheckSession final : public FrameReadTask {
         callback_(std::move(callback)),
         diagnostic_(diagnostic),
         document_(frame->GetWeakDocumentPtr()) {
-    for (const auto& [name, binding] : binding_.roles) {
-      if (binding.all) {
-        all_roles_.push_back(name);
+    for (const auto& role : binding_.roles) {
+      if (role.all) {
+        all_roles_.push_back(role.name);
       }
     }
   }
