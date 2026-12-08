@@ -115,13 +115,13 @@ constexpr int kMaxHoldMs = 5000;
 
 // Crawl mode (sample-captcha-trajectory): the press..park cap, the plan
 // bounds the executor enforces on its own (the registry clamps to the
-// collected geometry first) and the hard sample-count bound that keeps a
-// pathological step/limit pair from running forever.
+// collected geometry first) and the per-session sample bound
+// (kMaxCaptchaCrawlSamples, captcha_executor.h) that keeps a pathological
+// step/limit pair from running forever.
 constexpr base::TimeDelta kMaxCrawlTime = base::Seconds(30);
 constexpr double kMaxCrawlLimitPx = 1200.0;
 constexpr double kMaxCrawlStepPx = 50.0;
 constexpr int kMaxCrawlDelayMs = 500;
-constexpr int kMaxCrawlSamples = 1024;
 
 // The same isolated world the collector reads the page from:
 // content::ISOLATED_WORLD_ID_CONTENT_END (= 1), justified in detail in
@@ -540,12 +540,12 @@ void CaptchaExecutor::RunCrawl(
   // (the origin counts) must fit the catalog of one session.
   const double planned_samples =
       std::ceil(crawl_.limit_px / crawl_.step_px) + 1.0;
-  if (planned_samples > kMaxCrawlSamples) {
+  if (planned_samples > kMaxCaptchaCrawlSamples) {
     Finish("error", "bad-plan",
            base::StrCat({"limitPx/stepPx needs ",
                          base::NumberToString(planned_samples),
                          " samples, more than ",
-                         base::NumberToString(kMaxCrawlSamples)}));
+                         base::NumberToString(kMaxCaptchaCrawlSamples)}));
     return;
   }
   if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
@@ -593,10 +593,10 @@ void CaptchaExecutor::CrawlNext() {
     return;
   }
   if (crawl_step_index_ > 0) {
-    if (static_cast<int>(crawl_samples_.size()) >= kMaxCrawlSamples) {
+    if (static_cast<int>(crawl_samples_.size()) >= kMaxCaptchaCrawlSamples) {
       Finish("error", "crawl-too-long",
              base::StrCat({"the crawl needs more than ",
-                           base::NumberToString(kMaxCrawlSamples),
+                           base::NumberToString(kMaxCaptchaCrawlSamples),
                            " samples (limitPx=",
                            base::NumberToString(crawl_.limit_px),
                            ", stepPx=", base::NumberToString(crawl_.step_px),
@@ -693,6 +693,9 @@ void CaptchaExecutor::ParkCrawl() {
   const int sample_count = static_cast<int>(crawl_samples_.size());
   CaptchaExecResult result;
   result.outcome = "parked";  // internal: the run continues
+  // The registry keys the park report off this flag (and the outcome); without
+  // it the samples would be lost in the verdict path and the press released.
+  result.parked = true;
   result.acted = acted_;
   result.execute_ms = execute_ms_;
   result.last_px = crawl_px_;

@@ -9,6 +9,7 @@
 #include <ranges>
 #include <utility>
 
+#include "base/check_op.h"
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "base/rand_util.h"
@@ -1037,7 +1038,11 @@ void CaptchaRegistry::OnCrawlStarted(base::WeakPtr<Challenge> challenge,
   if (!ch) {
     return;
   }
-  if (!result.parked) {
+  // The park report is the internal "parked" outcome AND the flag; treat
+  // either as parked so a divergence can never send the samples into the
+  // verdict path (which answers the Outcome envelope and releases the press).
+  DCHECK_EQ(result.parked, result.outcome == "parked");
+  if (!result.parked && result.outcome != "parked") {
     // The press was never parked (the crawl failed first): the ordinary
     // outcome path answers the sample caller and restores the challenge.
     OnSolved(challenge, attempt, std::move(result));
@@ -1072,7 +1077,16 @@ void CaptchaRegistry::OnCrawlStarted(base::WeakPtr<Challenge> challenge,
     }
   }
   base::ListValue samples;
-  for (const CaptchaCrawlSample& sample : ch->crawl_samples) {
+  // The reply is bounded by construction: the executor refuses a plan that
+  // needs more than kMaxCaptchaCrawlSamples entries and stops at the bound,
+  // and the loop below never serializes more (the DCHECK guards the contract).
+  DCHECK_LE(ch->crawl_samples.size(),
+            static_cast<size_t>(kMaxCaptchaCrawlSamples));
+  const size_t reported =
+      std::min(ch->crawl_samples.size(),
+               static_cast<size_t>(kMaxCaptchaCrawlSamples));
+  for (size_t i = 0; i < reported; ++i) {
+    const CaptchaCrawlSample& sample = ch->crawl_samples[i];
     double proportion_x = 0.0;
     double proportion_y = 0.0;
     if (background) {

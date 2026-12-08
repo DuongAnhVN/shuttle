@@ -124,6 +124,11 @@ struct CaptchaCrawlPlan {
   std::string piece_selector;  // data: reaches the page as a JSON literal
 };
 
+// The hard bound of one crawl session: `limit_px / step_px + 1` reads must fit
+// it (a plan that would need more is refused before any input), and the
+// sample tool's reply never carries more entries than this.
+inline constexpr int kMaxCaptchaCrawlSamples = 1024;
+
 struct CaptchaExecResult {
   CaptchaExecResult();
   CaptchaExecResult(const CaptchaExecResult&);
@@ -144,6 +149,9 @@ struct CaptchaExecResult {
   // Crawl mode only: the trajectory read while pressed, the last slider
   // displacement, and whether this result is the "parked" report (press
   // still down, the run continues through FinishCrawl) instead of a verdict.
+  // `parked` and outcome "parked" are always set together; the registry treats
+  // either as the park report and answers {challengeId, pressed:true, samples,
+  // lastPx, limitPx} for it, never the Outcome envelope.
   std::vector<CaptchaCrawlSample> samples;
   double last_px = 0;
   bool parked = false;
