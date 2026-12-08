@@ -202,6 +202,15 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   trusted-input path (move/press/release, never a drag) and then polls the stored background bytes for up to 8 s
   (0.5-15 s) while the detector recollects on its own; it answers `{challengeId, clicked, changed, waitedMs}` and
   never emits events, changes status or starts a collection. A live solve/crawl/capture is never stolen (`busy`).
+- **Verdict predicates (transition semantics):** the rule's `success`/`failure` markers compile to predicates (`appear`,
+  `disappear`, `textAppears`, `urlChanged`, `urlContains`, `contentChanged`); the wire keys stay the aliases so
+  existing rules parse. The baseline is read just before the gesture's first press (a parked crawl: before its
+  finish swing) and anything already true at the baseline is inert for the attempt (`baseline-true=n/total` in
+  `detail`) - never a verdict. All-inert answers `unconfirmed/verify-ambiguous`, an unreadable baseline
+  `unconfirmed/verify-baseline-failed`; failure is still checked before success and the outcome stays three-way.
+  Outcome details carry the page origin only, not the full URL. The CAPTCHA tools are gated by a
+  `captcha_privileged` flag on their `mcp_tools.cc` entry (one check in `shuttle_service.cc`), so a new CAPTCHA tool
+  is never fail-open in multi-profile mode.
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

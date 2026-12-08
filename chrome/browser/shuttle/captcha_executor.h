@@ -78,8 +78,37 @@ namespace shuttle {
 // and release on a selector's element centre (no drag, no verdict), with the
 // same mapping and release guarantee as the others.
 
-// The rule's verdict conditions (contract §1 `success` / `failure`), flattened.
-// An all-empty spec means "no verify": the run ends unconfirmed/no-verify.
+// One verdict predicate. Values are data (selectors/text/URL substrings reach
+// the page only as JSON string literals):
+//   kAppear          a selector's element is visible;
+//   kDisappear       a selector's element is gone or invisible;
+//   kTextAppears     the page text contains it (case/space-insensitive);
+//   kUrlContains     the current URL contains it;
+//   kUrlChanged      the URL differs from the baseline;
+//   kContentChanged  the content signature of the selector's element differs
+//                    from the baseline (canvas/img/other: see the .cc).
+enum class CaptchaPredicateKind {
+  kAppear,
+  kDisappear,
+  kTextAppears,
+  kUrlContains,
+  kUrlChanged,
+  kContentChanged
+};
+
+struct CaptchaVerifyPredicate {
+  CaptchaPredicateKind kind = CaptchaPredicateKind::kAppear;
+  std::string value;
+};
+
+// The rule's verdict conditions as predicates (contract §1 `success` /
+// `failure` are the aliases that still parse: selector -> appear, text ->
+// textAppears, url -> urlContains). TRANSITION semantics: the baseline is read
+// just before the gesture's first press; a predicate already true at the
+// baseline is INERT for that attempt (reported as "baseline-true", it can never
+// produce a verdict). A spec whose predicates are all inert answers
+// unconfirmed/verify-ambiguous, never rejected. An empty spec means "no
+// verify": unconfirmed/no-verify, as before.
 struct CaptchaVerifySpec {
   CaptchaVerifySpec();
   CaptchaVerifySpec(const CaptchaVerifySpec&);
@@ -87,11 +116,9 @@ struct CaptchaVerifySpec {
   CaptchaVerifySpec(CaptchaVerifySpec&&);
   CaptchaVerifySpec& operator=(CaptchaVerifySpec&&);
   ~CaptchaVerifySpec();
-  std::string success_text;
-  std::string success_selector;
-  std::string success_url;
-  std::string failure_text;
-  std::string failure_selector;
+  std::vector<CaptchaVerifyPredicate> success;
+  std::vector<CaptchaVerifyPredicate> failure;
+  bool empty() const { return success.empty() && failure.empty(); }
 };
 
 // One slide gesture, CSS px in the FRAME's viewport (the coordinate space of
@@ -250,6 +277,8 @@ class CaptchaExecutor final : public content::WebContentsObserver {
 
   void StartGesture();
   void OnFrameOffset(base::Value value);
+  void ReadVerifyBaseline(base::OnceClosure then);
+  void OnVerifyBaseline(base::Value value);
   void Tick();
   void DeadlineExceeded();
   void OnWatchdog();
@@ -268,6 +297,7 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   void BeginMapping();  // maps the frame space, then StartMappedGesture()
   void StartMappedGesture();
   void StartCrawl();
+  void PlayCrawlFinishSwing();
   void CrawlNext();       // send the next step's move (none for the origin)
   void CrawlRead();       // read the piece after the step settles
   void OnCrawlSample(base::Value value);
@@ -319,6 +349,17 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   bool acted_ = false;
   bool press_open_ = false;
 
+  // Verdict baseline (ITEM 2 transition semantics): the predicate answers read
+  // just before the gesture's first press. A predicate whose baseline answer
+  // already satisfies it is inert for the attempt. The values are "1"/"0" for
+  // boolean predicates and "s<signature>" for urlChanged/contentChanged.
+  std::vector<std::string> verify_baseline_success_;
+  std::vector<std::string> verify_baseline_failure_;
+  bool verify_baseline_taken_ = false;
+  bool verify_baseline_failed_ = false;
+  size_t verify_inert_ = 0;  // predicates inert at the baseline (detail only)
+  base::OnceClosure after_baseline_;
+
   std::vector<GestureAction> actions_;
   size_t action_index_ = 0;
 
@@ -331,6 +372,7 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   double crawl_read_px_ = 0;    // position of the read in flight
   int crawl_step_index_ = 0;    // 0 = origin read, 1.. = stepped reads
   bool crawl_parked_ = false;   // press held, FinishCrawl not called yet
+  double crawl_target_px_ = 0;  // FinishCrawl's clamped target
   // Early stop state (stopProportion): the first px whose proportion reached
   // the prediction (< 0 = not crossed yet; CrawlStopAfterSample carries it).
   double crawl_crossing_px_ = -1;

@@ -145,6 +145,53 @@ std::string JsonQuote(std::string_view value) {
   return base::GetQuotedJSONString(value);
 }
 
+// The predicate list as the page script consumes it: [{k, v?}], every value a
+// JSON string literal (data, never code).
+std::string PredicatesJson(
+    const std::vector<CaptchaVerifyPredicate>& predicates) {
+  std::string out = "[";
+  bool first = true;
+  for (const CaptchaVerifyPredicate& predicate : predicates) {
+    if (!first) {
+      out += ",";
+    }
+    first = false;
+    const char* key = "appear";
+    std::string value;
+    switch (predicate.kind) {
+      case CaptchaPredicateKind::kAppear:
+        key = "appear";
+        value = predicate.value;
+        break;
+      case CaptchaPredicateKind::kDisappear:
+        key = "disappear";
+        value = predicate.value;
+        break;
+      case CaptchaPredicateKind::kTextAppears:
+        key = "text";
+        value = predicate.value;
+        break;
+      case CaptchaPredicateKind::kUrlContains:
+        key = "url";
+        value = predicate.value;
+        break;
+      case CaptchaPredicateKind::kUrlChanged:
+        key = "urlChanged";
+        break;
+      case CaptchaPredicateKind::kContentChanged:
+        key = "content";
+        value = predicate.value;
+        break;
+    }
+    out += std::string("{\"k\":") + JsonQuote(key);
+    if (predicate.kind != CaptchaPredicateKind::kUrlChanged) {
+      out += ",\"v\":" + JsonQuote(value);
+    }
+    out += "}";
+  }
+  return out + "]";
+}
+
 // JS smoothstep, the same curve as Manager executor.js easeInOut / pointer.js.
 double EaseInOut(double t) {
   return t * t * (3.0 - 2.0 * t);
@@ -155,54 +202,17 @@ bool CoordsOk(double x, double y) {
          std::abs(y) <= kCoordLimit;
 }
 
-// The page's own verdict report, re-read on every poll so a navigation in
-// between is survived: every poll sends a fresh script against whatever
-// document is there now (Manager verifyScript, semantics copied verbatim;
-// conditions are data - JSON string literals - never code). The caller
-// checks failure before success: a page that reports both has not been
-// passed.
+// One read of every verdict predicate (ITEM 2): the page evaluates each
+// predicate NOW and returns a typed answer per predicate (boolean, or a
+// signature the browser compares with the baseline). The caller (the executor)
+// owns the baseline, so it can treat a predicate that was already true at the
+// press as inert. `href` in the reply is the ORIGIN only: the full URL is
+// compared in-page for urlContains/urlChanged and never leaves the document
+// beyond the origin (the outcome detail used to carry the whole URL).
 std::string BuildVerifyScript(const CaptchaVerifySpec& verify) {
-  std::string success = "{";
-  bool first = true;
-  for (const auto& field : {
-           std::pair{"text", &verify.success_text},
-           std::pair{"selector", &verify.success_selector},
-           std::pair{"url", &verify.success_url},
-       }) {
-    if (field.second->empty()) {
-      continue;
-    }
-    if (!first) {
-      success += ",";
-    }
-    first = false;
-    success += JsonQuote(field.first) + ":" + JsonQuote(*field.second);
-  }
-  success += "}";
-  std::string failure = "{";
-  first = true;
-  for (const auto& field : {
-           std::pair{"text", &verify.failure_text},
-           std::pair{"selector", &verify.failure_selector},
-       }) {
-    if (field.second->empty()) {
-      continue;
-    }
-    if (!first) {
-      failure += ",";
-    }
-    first = false;
-    failure += JsonQuote(field.first) + ":" + JsonQuote(*field.second);
-  }
-  failure += "}";
-
-  const std::string conditions = "{\"success\":" +
-                                 (success == "{}" ? std::string("null")
-                                                  : success) +
-                                 ",\"failure\":" +
-                                 (failure == "{}" ? std::string("null")
-                                                  : failure) +
-                                 "}";
+  const std::string conditions =
+      std::string("{\"success\":") + PredicatesJson(verify.success) +
+      ",\"failure\":" + PredicatesJson(verify.failure) + "}";
   return "(() => { /*captcha-verify*/\n  const V = " + conditions + R"JS(;
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').toLowerCase();
   const text = norm(document.body ? document.body.innerText : '').slice(0, 40000);
@@ -215,15 +225,107 @@ std::string BuildVerifyScript(const CaptchaVerifySpec& verify) {
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   };
-  const hit = (c) => {
-    if (!c) return false;
-    if (c.text && text.indexOf(norm(c.text)) >= 0) return true;
-    if (c.selector && visible(c.selector)) return true;
-    if (c.url && String(location.href).indexOf(c.url) >= 0) return true;
-    return false;
+  const sig = (sel) => {
+    let el = null;
+    try { el = document.querySelector(sel); } catch (e) { return ''; }
+    if (!el) return '';
+    if (el.tagName === 'CANVAS') {
+      const w = el.width | 0, h = el.height | 0;
+      if (w <= 0 || h <= 0) return '';
+      if (w * h > 4194304) return 'big:' + w + 'x' + h;
+      try {
+        const u = el.toDataURL('image/png');
+        return 'c:' + u.length + ':' + u.slice(-64);
+      } catch (e) {
+        return 't:' + w + 'x' + h;
+      }
+    }
+    if (el.tagName === 'IMG') {
+      const src = String(el.currentSrc || el.src || '');
+      return 'i:' + src.length + ':' + (el.naturalWidth | 0) + 'x' + (el.naturalHeight | 0);
+    }
+    return 'e:' + String(el.innerHTML || '').length;
   };
-  return { ok: true, href: String(location.href).slice(0, 300), success: hit(V.success), failure: hit(V.failure), text };
+  const ev = (p) => {
+    if (p.k === 'appear') return { b: visible(p.v) };
+    if (p.k === 'disappear') return { b: !visible(p.v) };
+    if (p.k === 'text') return { b: text.indexOf(norm(p.v)) >= 0 };
+    if (p.k === 'url') return { b: String(location.href).indexOf(p.v) >= 0 };
+    if (p.k === 'urlChanged') return { s: String(location.href) };
+    if (p.k === 'content') return { s: sig(p.v) };
+    return { b: false };
+  };
+  const run = (list) => (list || []).map(ev);
+  return { ok: true, href: String(location.origin).slice(0, 300), text,
+           success: run(V.success), failure: run(V.failure) };
 })())JS";
+}
+
+// One predicate answer from the reply/[[baseline]] encoded as "1"/"0" for a
+// boolean predicate or "s<signature>" for a signature predicate.
+bool PredicateAnswer(const base::DictValue& entry, std::string* out) {
+  if (const std::optional<bool> boolean = entry.FindBool("b")) {
+    *out = *boolean ? "1" : "0";
+    return true;
+  }
+  if (const std::string* signature = entry.FindString("s")) {
+    *out = "s" + *signature;
+    return true;
+  }
+  return false;
+}
+
+// A predicate whose baseline already satisfies it is inert: it can never
+// produce a verdict for this attempt (ITEM 2).
+bool PredicateInert(CaptchaPredicateKind kind, const std::string& baseline) {
+  switch (kind) {
+    case CaptchaPredicateKind::kUrlChanged:
+    case CaptchaPredicateKind::kContentChanged:
+      return baseline.size() <= 1;  // "s" with no signature: unreadable
+    case CaptchaPredicateKind::kAppear:
+    case CaptchaPredicateKind::kDisappear:
+    case CaptchaPredicateKind::kTextAppears:
+    case CaptchaPredicateKind::kUrlContains:
+      return baseline == "1";
+  }
+  return true;
+}
+
+// The predicate is true NOW, relative to its baseline.
+bool PredicateTrue(CaptchaPredicateKind kind,
+                   const std::string& baseline,
+                   const std::string& current) {
+  switch (kind) {
+    case CaptchaPredicateKind::kUrlChanged:
+    case CaptchaPredicateKind::kContentChanged:
+      return current != baseline;
+    case CaptchaPredicateKind::kDisappear:
+    case CaptchaPredicateKind::kAppear:
+    case CaptchaPredicateKind::kTextAppears:
+    case CaptchaPredicateKind::kUrlContains:
+      return current == "1";
+  }
+  return false;
+}
+
+// The predicate lists of one reply, in order. False when the reply is malformed
+// (treated as a failed read, like a null reply).
+bool ParsePredicateAnswers(const base::ListValue* list,
+                           size_t expected,
+                           std::vector<std::string>* out) {
+  if (!list || list->size() != expected) {
+    return false;
+  }
+  out->clear();
+  for (const base::Value& item : *list) {
+    const base::DictValue* entry = item.GetIfDict();
+    std::string answer;
+    if (!entry || !PredicateAnswer(*entry, &answer)) {
+      return false;
+    }
+    out->push_back(std::move(answer));
+  }
+  return true;
 }
 
 // The same /*captcha-frame-offset*/ read the collector makes: the frame's
@@ -470,14 +572,89 @@ void CaptchaExecutor::BeginMapping() {
 void CaptchaExecutor::StartMappedGesture() {
   switch (mode_) {
     case Mode::kCrawl:
+      if (!verify_baseline_taken_) {
+        ReadVerifyBaseline(
+            base::BindOnce(&CaptchaExecutor::StartCrawl,
+                           weak_factory_.GetWeakPtr()));
+        return;
+      }
       StartCrawl();
-      break;
+      return;
     case Mode::kClick:
       StartClick();
-      break;
+      return;
     case Mode::kSlide:
+      if (!verify_baseline_taken_) {
+        ReadVerifyBaseline(
+            base::BindOnce(&CaptchaExecutor::StartGesture,
+                           weak_factory_.GetWeakPtr()));
+        return;
+      }
       StartGesture();
-      break;
+      return;
+  }
+}
+
+void CaptchaExecutor::ReadVerifyBaseline(base::OnceClosure then) {
+  if (finished_) {
+    return;
+  }
+  if (!frame_) {
+    verify_baseline_failed_ = true;
+    verify_baseline_taken_ = true;
+    std::move(then).Run();
+    return;
+  }
+  // A spec with no predicates needs no baseline: the run answers
+  // unconfirmed/no-verify exactly as before, and a parked crawl's finish can
+  // still take its own baseline later.
+  if (verify_.empty()) {
+    std::move(then).Run();
+    return;
+  }
+  after_baseline_ = std::move(then);
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(BuildVerifyScript(verify_)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnVerifyBaseline,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnVerifyBaseline(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const base::ListValue* success = ok ? dict->FindList("success") : nullptr;
+  const base::ListValue* failure = ok ? dict->FindList("failure") : nullptr;
+  if (!ok || !ParsePredicateAnswers(success, verify_.success.size(),
+                                    &verify_baseline_success_) ||
+      !ParsePredicateAnswers(failure, verify_.failure.size(),
+                             &verify_baseline_failure_)) {
+    verify_baseline_failed_ = true;
+  } else {
+    // How many predicates are inert for this attempt (detail only): a
+    // condition already true at the press can never produce a verdict.
+    verify_inert_ = 0;
+    for (size_t i = 0; i < verify_.success.size(); ++i) {
+      if (PredicateInert(verify_.success[i].kind, verify_baseline_success_[i])) {
+        ++verify_inert_;
+      }
+    }
+    for (size_t i = 0; i < verify_.failure.size(); ++i) {
+      if (PredicateInert(verify_.failure[i].kind, verify_baseline_failure_[i])) {
+        ++verify_inert_;
+      }
+    }
+  }
+  verify_baseline_taken_ = true;
+  base::OnceClosure then = std::move(after_baseline_);
+  after_baseline_ = base::OnceClosure();
+  if (then) {
+    std::move(then).Run();
   }
 }
 
@@ -784,19 +961,30 @@ void CaptchaExecutor::FinishCrawl(
   callback_ = std::move(callback);
   verify_ = verify;
   verify_timeout_ = verify_timeout;
+  crawl_target_px_ = std::isfinite(target_px)
+                         ? std::clamp(target_px, 0.0, crawl_.limit_px)
+                         : crawl_.limit_px;
   const base::TimeTicks now = base::TimeTicks::Now();
   const base::TimeTicks cap = now + kMaxRunTime;
   hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
   watchdog_.Start(FROM_HERE, hard_stop_ - now, this,
                   &CaptchaExecutor::OnWatchdog);
+  // The parked crawl's press happened before the verify spec existed, so the
+  // baseline is taken here, before the release: a condition that became true
+  // during the (slow) sampling is inert, exactly like one true at the press.
+  ReadVerifyBaseline(base::BindOnce(&CaptchaExecutor::PlayCrawlFinishSwing,
+                                    weak_factory_.GetWeakPtr()));
+}
 
+void CaptchaExecutor::PlayCrawlFinishSwing() {
+  if (finished_) {
+    return;
+  }
   // The human-like ending: two swing passes around the target with a
   // shrinking amplitude, a small +3 px overshoot back to it, then the pause
   // and the release at the target. Bounded: 6 moves + 1 release, every point
   // inside the sampled track range.
-  const double target =
-      std::isfinite(target_px) ? std::clamp(target_px, 0.0, crawl_.limit_px)
-                               : crawl_.limit_px;
+  const double target = crawl_target_px_;
   const double max_x = crawl_.from_x + crawl_.limit_px;
   const double y = crawl_.from_y;
   auto at = [&](double px) {
@@ -1074,13 +1262,29 @@ void CaptchaExecutor::StartVerify() {
     return;
   }
   timer_.Stop();
-  have_verify_ =
-      !verify_.success_text.empty() || !verify_.success_selector.empty() ||
-      !verify_.success_url.empty() || !verify_.failure_text.empty() ||
-      !verify_.failure_selector.empty();
+  have_verify_ = !verify_.empty();
   if (!have_verify_) {
     Finish("unconfirmed", "no-verify",
            base::StrCat({"events=", base::NumberToString(events_sent_)}));
+    return;
+  }
+  if (!verify_baseline_taken_ || verify_baseline_failed_) {
+    // Without a trustworthy baseline no predicate can be judged: never guess a
+    // verdict (ITEM 2), and never answer rejected from an un-based condition.
+    Finish("unconfirmed", "verify-baseline-failed",
+           base::StrCat({"events=", base::NumberToString(events_sent_),
+                         " baseline=",
+                         verify_baseline_taken_ ? "failed" : "missing"}));
+    return;
+  }
+  const size_t total = verify_.success.size() + verify_.failure.size();
+  if (verify_inert_ >= total) {
+    // Every condition was already satisfied at the press: none of them can
+    // produce a verdict for this attempt.
+    Finish("unconfirmed", "verify-ambiguous",
+           base::StrCat({"events=", base::NumberToString(events_sent_),
+                         " baseline-true=", base::NumberToString(verify_inert_),
+                         "/", base::NumberToString(total)}));
     return;
   }
   // The verdict window: min(caller's verify_timeout, remaining hard cap).
@@ -1105,6 +1309,9 @@ void CaptchaExecutor::PollVerify() {
     Finish("unconfirmed", "verify-timeout",
            base::StrCat({"events=", base::NumberToString(events_sent_),
                          " polls=", base::NumberToString(verify_polls_),
+                         " baseline-true=", base::NumberToString(verify_inert_),
+                         "/", base::NumberToString(verify_.success.size() +
+                                                   verify_.failure.size()),
                          capped ? " capped=1" : ""}));
     return;
   }
@@ -1170,7 +1377,13 @@ void CaptchaExecutor::OnVerifyResult(base::Value value) {
   }
   const base::DictValue* dict = value.GetIfDict();
   const bool ok = dict && dict->FindBool("ok").value_or(false);
-  if (!ok) {
+  std::vector<std::string> success;
+  std::vector<std::string> failure;
+  if (!ok ||
+      !ParsePredicateAnswers(dict->FindList("success"), verify_.success.size(),
+                             &success) ||
+      !ParsePredicateAnswers(dict->FindList("failure"), verify_.failure.size(),
+                             &failure)) {
     // A failed read: a navigation may cost one, a dead frame costs three
     // (Manager MAX_VERIFY_ERRORS). The next poll is scheduled regardless;
     // PollVerify re-resolves a replaced frame, the watchdog ends the run if
@@ -1188,26 +1401,50 @@ void CaptchaExecutor::OnVerifyResult(base::Value value) {
   }
   verify_errors_ = 0;
   ++verify_polls_;
-  const bool failure = dict->FindBool("failure").value_or(false);
-  const bool success = dict->FindBool("success").value_or(false);
   const std::string text =
       dict->FindString("text") ? *dict->FindString("text") : std::string();
+  // The origin only: the full URL stays in the page (see BuildVerifyScript).
   const std::string href =
       dict->FindString("href") ? *dict->FindString("href") : std::string();
-  // Failure is checked FIRST: a page reporting both has not been passed.
-  if (failure) {
+  const size_t total = verify_.success.size() + verify_.failure.size();
+  const std::string counts =
+      base::StrCat({"events=", base::NumberToString(events_sent_),
+                    " polls=", base::NumberToString(verify_polls_),
+                    " baseline-true=", base::NumberToString(verify_inert_), "/",
+                    base::NumberToString(total), " href=", href});
+  // Failure is checked FIRST: a page reporting both has not been passed. Only
+  // a predicate that was false at the baseline can fire (ITEM 2).
+  bool rejected = false;
+  for (size_t i = 0; i < verify_.failure.size(); ++i) {
+    if (PredicateInert(verify_.failure[i].kind, verify_baseline_failure_[i])) {
+      continue;
+    }
+    if (PredicateTrue(verify_.failure[i].kind, verify_baseline_failure_[i],
+                      failure[i])) {
+      rejected = true;
+      break;
+    }
+  }
+  if (rejected) {
     Finish("rejected", "verify-failure",
-           base::StrCat({"events=", base::NumberToString(events_sent_),
-                         " polls=", base::NumberToString(verify_polls_),
-                         MentionsExpiry(text) ? " page-reported-expiry=1" : "",
-                         " href=", href}));
+           base::StrCat({counts, MentionsExpiry(text)
+                                     ? " page-reported-expiry=1"
+                                     : ""}));
     return;
   }
-  if (success) {
-    Finish("verified", "",
-           base::StrCat({"events=", base::NumberToString(events_sent_),
-                         " polls=", base::NumberToString(verify_polls_),
-                         " href=", href}));
+  bool verified = false;
+  for (size_t i = 0; i < verify_.success.size(); ++i) {
+    if (PredicateInert(verify_.success[i].kind, verify_baseline_success_[i])) {
+      continue;
+    }
+    if (PredicateTrue(verify_.success[i].kind, verify_baseline_success_[i],
+                      success[i])) {
+      verified = true;
+      break;
+    }
+  }
+  if (verified) {
+    Finish("verified", "", counts);
     return;
   }
   ScheduleNextPoll();

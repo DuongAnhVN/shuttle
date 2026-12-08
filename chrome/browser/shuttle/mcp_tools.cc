@@ -1712,16 +1712,19 @@ constexpr Tool kTools[] = {
      "stays; a lower revision is stale-revision unless identical. Applied "
      "to every agent tab from now on; live challenges of removed rules "
      "retire.",
-     captcha_tools::kSetCaptchaRulesArgs, &captcha_tools::SetCaptchaRulesTool},
+     captcha_tools::kSetCaptchaRulesArgs, &captcha_tools::SetCaptchaRulesTool,
+     /*captcha_privileged=*/true},
     {"get-captcha-rules",
      "Status of the applied CAPTCHA rule snapshot: {revision, applied, "
      "enabledCount, lastError?}. The rules themselves stay in the Manager.",
-     captcha_tools::kGetCaptchaRulesArgs, &captcha_tools::GetCaptchaRulesTool},
+     captcha_tools::kGetCaptchaRulesArgs, &captcha_tools::GetCaptchaRulesTool,
+     /*captcha_privileged=*/true},
     {"probe-captcha",
      "Run the CAPTCHA detector once over a leased tab's frames (detect "
      "only, never acts): {targetId, frames:[{url, ruleId?, state: "
      "\"none\"|\"candidate\"|\"ready\"|\"excluded\", missing?}]}.",
-     captcha_tools::kProbeCaptchaArgs, &captcha_tools::ProbeCaptchaTool},
+     captcha_tools::kProbeCaptchaArgs, &captcha_tools::ProbeCaptchaTool,
+     /*captcha_privileged=*/true},
     {"wait-captcha-events",
      "Long-poll the CAPTCHA event ring (256 kept): {events:[{seq, at, "
      "type: \"challenge-ready\"|\"challenge-gone\"|\"solve-started\"|"
@@ -1730,14 +1733,16 @@ constexpr Tool kTools[] = {
      "`cursor` exist, else after waitMs (default 20000, max 30000) with an "
      "empty list.",
      captcha_tools::kWaitCaptchaEventsArgs,
-     &captcha_tools::WaitCaptchaEventsTool},
+     &captcha_tools::WaitCaptchaEventsTool,
+     /*captcha_privileged=*/true},
     {"get-captcha-challenge",
      "One challenge's captured state: {challengeId, targetId, ruleId, type, "
      "stateRevision, capturedAt, images:{role:{mime,b64,width,height,source}}, "
      "instruction|null, geometry:{role:{x,y,width,height}} (CSS px in the "
      "frame viewport at capture), frameUrl}. Errors: challenge-not-found, "
      "challenge-gone, challenge-capturing.",
-     captcha_tools::kChallengeIdArgs, &captcha_tools::GetCaptchaChallengeTool},
+     captcha_tools::kChallengeIdArgs, &captcha_tools::GetCaptchaChallengeTool,
+     /*captcha_privileged=*/true},
     {"diagnose-captcha-recheck",
      "Read-only metadata comparison against a stored CAPTCHA capture. Uses "
      "the actual recheck source/screenshot paths without scrolling or input; "
@@ -1746,7 +1751,8 @@ constexpr Tool kTools[] = {
      "control affordances) and geometry deltas. No images, hashes or URLs. "
      "Decoded-pixel equality is null/not-comparable. At most two calls, with "
      "a 10 second deadline.",
-     captcha_tools::kChallengeIdArgs, &captcha_tools::DiagnoseCaptchaRecheckTool},
+     captcha_tools::kChallengeIdArgs, &captcha_tools::DiagnoseCaptchaRecheckTool,
+     /*captcha_privileged=*/true},
     {"solve-captcha-challenge",
      "Attempt one puzzle-slide solve {challengeId, stateRevision, "
      "solution.slideXProportion, verifyTimeoutMs?, deadlineMs?}: rechecks "
@@ -1755,7 +1761,8 @@ constexpr Tool kTools[] = {
      "travel maths, and verifies the rule's success/failure. While it runs, "
      "mutating page tools and CDP input on that tab answer "
      "captcha-in-progress. Returns the Outcome.",
-     captcha_tools::kSolveCaptchaArgs, &captcha_tools::SolveCaptchaChallengeTool},
+     captcha_tools::kSolveCaptchaArgs, &captcha_tools::SolveCaptchaChallengeTool,
+     /*captcha_privileged=*/true},
     {"sample-captcha-trajectory",
      "Press a puzzle-slide handle and SAMPLE its trajectory without releasing "
      "{challengeId, stateRevision, limitPx?, stepPx?, stopProportion?}. Runs "
@@ -1772,7 +1779,8 @@ constexpr Tool kTools[] = {
      "One session at a time (busy); an abandoned press is released after 30 s. "
      "The tab stays locked meanwhile.",
      captcha_tools::kSampleCaptchaTrajectoryArgs,
-     &captcha_tools::SampleCaptchaTrajectoryTool},
+     &captcha_tools::SampleCaptchaTrajectoryTool,
+     /*captcha_privileged=*/true},
     {"finish-captcha-crawl",
      "Release a pressed crawl at targetPx and verify {challengeId, targetPx?, "
      "verifyTimeoutMs?, deadlineMs?}. targetPx is clamped to [0, limitPx]; "
@@ -1783,7 +1791,8 @@ constexpr Tool kTools[] = {
      "the same Outcome as solve-captcha-challenge; no-session without a parked "
      "crawl of that challenge.",
      captcha_tools::kFinishCaptchaCrawlArgs,
-     &captcha_tools::FinishCaptchaCrawlTool},
+     &captcha_tools::FinishCaptchaCrawlTool,
+     /*captcha_privileged=*/true},
      {"reset-captcha-challenge",
      "Click a puzzle-slide widget's reset control, then wait for the picture "
      "to change {challengeId, selector, waitMs?}. The selector is the reset "
@@ -1797,12 +1806,14 @@ constexpr Tool kTools[] = {
      "Refuses challenge-not-found/challenge-gone/busy (a live solve or crawl "
      "is never stolen).",
      captcha_tools::kResetCaptchaChallengeArgs,
-     &captcha_tools::ResetCaptchaChallengeTool},
+     &captcha_tools::ResetCaptchaChallengeTool,
+     /*captcha_privileged=*/true},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "
      "reason cancelled). {ok:true, state}.",
-     captcha_tools::kChallengeIdArgs, &captcha_tools::CancelCaptchaChallengeTool},
+     captcha_tools::kChallengeIdArgs, &captcha_tools::CancelCaptchaChallengeTool,
+     /*captcha_privileged=*/true},
 };
 
 }  // namespace

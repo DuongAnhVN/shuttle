@@ -573,16 +573,9 @@ void ShuttleService::HandleMcpRequest(const std::string& host,
   // The CAPTCHA registry is browser-wide, while scoped callers in
   // multi-profile mode are authorized only for their selected Profile.
   // Keep these tools admin-only there; legacy single-profile behavior is
-  // unchanged.
-  constexpr std::string_view kBrowserWideCaptchaTools[] = {
-      "set-captcha-rules", "get-captcha-rules", "probe-captcha",
-      "wait-captcha-events", "get-captcha-challenge",
-      "solve-captcha-challenge", "cancel-captcha-challenge",
-      "sample-captcha-trajectory", "finish-captcha-crawl",
-      "reset-captcha-challenge", "diagnose-captcha-recheck"};
-  if (BrowserProfileRouter::Get() && !admin &&
-      std::ranges::find(kBrowserWideCaptchaTools, *name) !=
-          std::ranges::end(kBrowserWideCaptchaTools)) {
+  // unchanged. The privilege is declared on the tool entry
+  // (`captcha_privileged`), so a new CAPTCHA tool cannot be fail-open.
+  if (BrowserProfileRouter::Get() && !admin && tool->captcha_privileged) {
     ToolResult denied = ToolResult::Error(
         "forbidden: CAPTCHA tools require an admin in multi-profile mode");
     std::move(callback).Run(kHttpOk, kJson,

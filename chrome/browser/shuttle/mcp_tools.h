@@ -61,6 +61,11 @@ struct Tool {
   // JSON Schema of the arguments.
   std::string_view input_schema;
   ToolFunction run;
+  // CAPTCHA native-detection tools drive the browser-wide registry and trusted
+  // input: with isolated Profiles on they are admin-only (refused to a
+  // non-admin in ShuttleService::HandleMcpRequest). The flag lives on the
+  // entry so a new CAPTCHA tool cannot be fail-open by forgetting a name list.
+  bool captcha_privileged = false;
 };
 
 base::span<const Tool> GetTools();

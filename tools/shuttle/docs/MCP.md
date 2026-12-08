@@ -280,10 +280,22 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   input sent**; the handle/track control affordances animate on their own and are checked by
   selector/presence/visibility/geometry only, never by encoded bytes), computes the contract's travel maths
   (`ratio`: `p·bgW·(trackW−handleW)/(bgW−pieceW)`, clamped; `direct`:
-  `p·bgW`), drags handle-centre → centre+travel with 14 eased moves and a 120 ms hold, then polls the rule's
-  failure/success markers. Returns the `Outcome` (`verified|rejected|stale|expired|unconfirmed|unsupported|error`,
+  `p·bgW`), drags handle-centre → centre+travel with 14 eased moves and a 120 ms hold, then evaluates the rule's
+  verdict predicates. Returns the `Outcome` (`verified|rejected|stale|expired|unconfirmed|unsupported|error`,
   `acted`, `verified`, `reason`, `timings`, `detail`). The mouse button is always released (finish, cancel, deadline,
   frame or tab death).
+- **Verdict predicates (transition semantics)**: the rule's `success` / `failure` markers are compiled to predicates —
+  `appear(selector)`, `disappear(selector)`, `textAppears(text)`, `urlChanged`, `urlContains(substring)`,
+  `contentChanged(role)` — and the wire keys stay the aliases (`selector` → appear, `text` → textAppears, `url` →
+  urlContains) so existing rules parse unchanged. The **baseline** is read just before the gesture's first press
+  (for a parked crawl: before the finish swing, i.e. after the sampling). A predicate already satisfied at the
+  baseline is **inert** for that attempt and can never produce a verdict; it is counted in `detail` as
+  `baseline-true=<n>/<total>`. Failure is still checked before success, the outcome stays three-way, and a spec whose
+  predicates are all inert answers `unconfirmed/verify-ambiguous` (never `rejected`); an unreadable baseline answers
+  `unconfirmed/verify-baseline-failed`. `contentChanged` compares a bounded element signature (canvas `toDataURL`
+  length + a 64-char tail, size-capped; a tainted canvas falls back to its pixel dimensions; `img` to src length and
+  natural size; other elements to their innerHTML length). Outcome details carry the page ORIGIN only, never the full
+  URL.
 - **`sample-captcha-trajectory {challengeId, stateRevision, limitPx?, stepPx?, stopProportion?}`**: the measured flow
   for widgets whose piece does not move linearly with the handle (Shopee: 80 px of slider turned a 48×48 piece at
   `translateX 0` into 60×60 at `translateX 81.5`), so no single proportion can land it. Validation and the freshness
@@ -367,8 +379,9 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
 - `challengeId` is opaque (`ch_<hex>`), one per live (tab, frame, widget) instance; an image change re-fires
   `challenge-ready` for the SAME id with `stateRevision` + 1; a solve with an older revision, or a fresh digest that
   differs from the stored one, is `stale` (`acted:false`). A gone widget/frame/tab speaks `challenge-gone`.
-- Access class: all CAPTCHA tools require an admin in multi-profile mode because the registry is browser-wide;
-  legacy single-profile mode remains unchanged.
+- Access class: the CAPTCHA tools are declared `captcha_privileged` on their `mcp_tools.cc` entry, so they require an
+  admin in multi-profile mode because the registry is browser-wide (a new CAPTCHA tool must carry the flag to be
+  gated); legacy single-profile mode remains unchanged.
 - Observation: leased tabs are observed at lease creation and forgotten on lease removal; request-time observation
   remains a fallback.
 - Probe: `smoke-captcha-detect.mjs` (fixtures on two local ports; no sidecar, and no CDP is used by the feature

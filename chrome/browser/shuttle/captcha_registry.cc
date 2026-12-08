@@ -132,6 +132,34 @@ CaptchaBindingSpec ToBindingSpec(const CaptchaRule& rule) {
   return spec;
 }
 
+// The rule's `success`/`failure` markers as verdict predicates (ITEM 2: the
+// wire keys stay the aliases; selector -> appear, text -> textAppears, url ->
+// urlContains). A condition already true at the press is inert in the executor.
+CaptchaVerifySpec ToVerifySpec(const CaptchaRule& rule) {
+  CaptchaVerifySpec spec;
+  if (!rule.success.selector.empty()) {
+    spec.success.push_back(
+        {CaptchaPredicateKind::kAppear, rule.success.selector});
+  }
+  if (!rule.success.text.empty()) {
+    spec.success.push_back(
+        {CaptchaPredicateKind::kTextAppears, rule.success.text});
+  }
+  if (!rule.success.url.empty()) {
+    spec.success.push_back(
+        {CaptchaPredicateKind::kUrlContains, rule.success.url});
+  }
+  if (!rule.failure.selector.empty()) {
+    spec.failure.push_back(
+        {CaptchaPredicateKind::kAppear, rule.failure.selector});
+  }
+  if (!rule.failure.text.empty()) {
+    spec.failure.push_back(
+        {CaptchaPredicateKind::kTextAppears, rule.failure.text});
+  }
+  return spec;
+}
+
 }  // namespace
 
 // static
@@ -822,12 +850,7 @@ void CaptchaRegistry::OnRechecked(base::WeakPtr<Challenge> challenge,
   plan.to_y = math->to_y;
   plan.moves = math->moves;
   plan.hold_ms = math->hold_ms;
-  CaptchaVerifySpec verify;
-  verify.success_text = ch->rule.success.text;
-  verify.success_selector = ch->rule.success.selector;
-  verify.success_url = ch->rule.success.url;
-  verify.failure_text = ch->rule.failure.text;
-  verify.failure_selector = ch->rule.failure.selector;
+  CaptchaVerifySpec verify = ToVerifySpec(ch->rule);
   ch->state = "executing";
   ch->executor = std::make_unique<CaptchaExecutor>(ch->contents, frame);
   ch->executor->Run(
@@ -1212,12 +1235,7 @@ void CaptchaRegistry::FinishCaptchaCrawl(const base::DictValue& args,
   ch->solve_finished = false;
   const uint64_t attempt = ++ch->attempt;
   ch->solve_callback = std::move(callback);
-  CaptchaVerifySpec verify;
-  verify.success_text = ch->rule.success.text;
-  verify.success_selector = ch->rule.success.selector;
-  verify.success_url = ch->rule.success.url;
-  verify.failure_text = ch->rule.failure.text;
-  verify.failure_selector = ch->rule.failure.selector;
+  const CaptchaVerifySpec verify = ToVerifySpec(ch->rule);
   ch->solve_watchdog.Start(
       FROM_HERE, base::Milliseconds(deadline_ms) + base::Seconds(5),
       base::BindOnce(&CaptchaRegistry::OnSolveDeadline,
