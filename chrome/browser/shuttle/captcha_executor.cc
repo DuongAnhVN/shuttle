@@ -760,7 +760,7 @@ void CaptchaExecutor::FinishCrawl(
       {GestureAction::Kind::kMove, at(target + 3.0), y, kStepDelay});
   actions_.push_back(
       {GestureAction::Kind::kMove, at(target), y, base::Milliseconds(
-                                                   base::RandInt(900, 1600))});
+                                                   base::RandIntInclusive(900, 1600))});
   actions_.push_back({GestureAction::Kind::kUp, at(target), y,
                       base::TimeDelta()});
   timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
