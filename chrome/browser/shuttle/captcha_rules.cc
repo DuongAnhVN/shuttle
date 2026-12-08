@@ -1,4 +1,4 @@
-// Copyright 2026 Silkweave
+﻿// Copyright 2026 Silkweave
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -11,6 +11,7 @@
 #include "base/json/json_writer.h"
 #include "base/json/string_escape.h"
 #include "base/strings/escape.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
@@ -383,7 +384,7 @@ bool ParseOneRule(const base::Value& value,
       if (!spec) {
         return fail(base::StrCat({"roles.", name, " is an object"}));
       }
-      for (const auto& entry : *spec) {
+      for (const auto entry : *spec) {
         const std::string& key = entry.first;
         if (key != "selector" && key != "required" && key != "kind" &&
             key != "all") {
@@ -840,7 +841,7 @@ bool CaptchaRootSanityOk(std::string_view root_selector,
 std::string CaptchaRuleHash(const CaptchaRule& rule) {
   const std::string digest =
       crypto::SHA256HashString(CanonicalRuleJson(rule));
-  const std::string hex = base::HexEncode(digest);
+  const std::string hex = base::HexEncodeLower(digest);
   return hex.substr(0, 16);
 }
 
