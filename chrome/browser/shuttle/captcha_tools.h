@@ -49,6 +49,23 @@ inline constexpr char kSolveCaptchaArgs[] = R"json({"type":"object","properties"
    "deadlineMs":{"type":"integer","minimum":500,"maximum":15000,"description":"Hard stop for the whole attempt (default 15000)."}},
   "required":["challengeId","stateRevision","solution"],"additionalProperties":false})json";
 
+// sample-captcha-trajectory / finish-captcha-crawl (contract section 2, the
+// measured non-linear puzzle-slide trajectory): press-and-sample in one call,
+// release-and-verify in another, with the solver's answer in between.
+inline constexpr char kSampleCaptchaTrajectoryArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The opaque ch_<hex> id from a challenge-ready event."},
+  "stateRevision":{"type":"integer","minimum":1,"description":"The revision of the fetched Challenge. An older one is answered stale with no input sent; the same freshness recheck as solve-captcha-challenge runs before anything is pressed."},
+  "limitPx":{"type":"integer","minimum":1,"maximum":1200,"description":"Last slider displacement to sample, CSS px from the handle centre. Clamped to min(track.width - handle.width, background.width * 0.85); absent: that maximum."},
+  "stepPx":{"type":"integer","minimum":1,"maximum":50,"description":"Sampling step, CSS px (default 3). limitPx/stepPx + 1 reads must stay within 1024 samples per session."}},
+  "required":["challengeId","stateRevision"],"additionalProperties":false})json";
+
+inline constexpr char kFinishCaptchaCrawlArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge whose crawl session is pressed."},
+  "targetPx":{"type":"number","minimum":0,"description":"Slider displacement to release at, CSS px; clamped to [0, limitPx]. Absent: release at the current position."},
+  "verifyTimeoutMs":{"type":"integer","minimum":0,"maximum":20000,"description":"Verdict wait after the release (default 6000)."},
+  "deadlineMs":{"type":"integer","minimum":500,"maximum":15000,"description":"Hard stop for the finish gesture and verdict (default 15000)."}},
+  "required":["challengeId"],"additionalProperties":false})json";
+
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
                          const base::DictValue& args,
@@ -71,6 +88,12 @@ void DiagnoseCaptchaRecheckTool(const ToolContext& context,
 void SolveCaptchaChallengeTool(const ToolContext& context,
                                const base::DictValue& args,
                                ToolCallback callback);
+void SampleCaptchaTrajectoryTool(const ToolContext& context,
+                                 const base::DictValue& args,
+                                 ToolCallback callback);
+void FinishCaptchaCrawlTool(const ToolContext& context,
+                            const base::DictValue& args,
+                            ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);

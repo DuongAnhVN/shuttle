@@ -224,6 +224,37 @@ std::optional<CaptchaSlideMath> BuildSlidePlan(double slide_x_proportion,
                                                double track_width,
                                                bool travel_direct);
 
+// The crawl plan of sample-captcha-trajectory (contract section 2; the piece
+// of a puzzle-slide widget does not travel linearly with the handle, so a
+// single proportion cannot land it and the caller samples the trajectory
+// instead):
+//   press point   = the handle centre (frame viewport CSS px);
+//   max travel    = min(track.width - handle.width, background.width * 0.85);
+//   limit_px      = clamp(requested_limit_px, 1, max travel), max travel when
+//                   the request is <= 0 (absent);
+//   step_px       = clamp(requested_step_px, 1, 50), 3 when <= 0 (absent).
+// nullopt on non-finite input, a non-positive background/track width or a max
+// travel below 1 px (there is nothing to sample). Field-for-field the steps
+// the executor's crawl mode runs.
+struct CaptchaCrawlMath {
+  double from_x = 0;
+  double from_y = 0;
+  double limit_px = 0;
+  double step_px = 3;
+};
+std::optional<CaptchaCrawlMath> BuildCrawlPlan(double background_width,
+                                               double handle_width,
+                                               double handle_center_x,
+                                               double handle_center_y,
+                                               double track_width,
+                                               double requested_limit_px,
+                                               double requested_step_px);
+
+// One crawl sample's coordinate: `center` relative to the box
+// [origin, origin + size], rounded to 1e-4 (the contract's wire precision).
+// A degenerate box (size <= 0 or non-finite) reports 0 instead of NaN/inf.
+double CrawlProportion(double center, double box_origin, double box_size);
+
 }  // namespace shuttle
 
 #endif  // CHROME_BROWSER_SHUTTLE_CAPTCHA_RULES_H_

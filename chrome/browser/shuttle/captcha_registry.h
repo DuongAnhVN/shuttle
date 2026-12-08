@@ -156,6 +156,17 @@ class CaptchaRegistry {
   // the revision is older, the frame is gone, the fresh digest differs (no
   // input is sent in those cases) or another solve already runs.
   void SolveChallenge(const base::DictValue& args, ToolCallback callback);
+  // sample-captcha-trajectory: presses the handle, steps the slider while
+  // reading the piece, and KEEPS the button down (a "crawl" session), so the
+  // caller can post the trajectory to a solver and then release at the answer.
+  // Same validation and freshness recheck as SolveChallenge; one session at a
+  // time browser-wide ("busy"), 30 s abandoned-press timeout.
+  void SampleCaptchaTrajectory(const base::DictValue& args,
+                               ToolCallback callback);
+  // finish-captcha-crawl: releases a parked crawl at targetPx (default: the
+  // current position) with a short human-like swing, then verifies and answers
+  // the same Outcome as SolveChallenge. "no-session" without a parked crawl.
+  void FinishCaptchaCrawl(const base::DictValue& args, ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -201,6 +212,18 @@ class CaptchaRegistry {
     std::unique_ptr<CaptchaExecutor> executor;
     ToolCallback solve_callback;       // the in-flight solve's caller
 
+    // Crawl session (sample-captcha-trajectory / finish-captcha-crawl): the
+    // executor's press is held across two tool calls. At most one such
+    // session exists browser-wide (AnyCrawlActive()).
+    bool crawl_sampling = false;   // press + reads in flight
+    bool crawl_parked = false;     // press held, waiting for a finish call
+    bool crawl_finishing = false;  // swing, release and verdict in flight
+    std::vector<CaptchaCrawlSample> crawl_samples;
+    double crawl_last_px = 0;
+    double crawl_limit_px = 0;
+    // 30 s safety release of a parked press whose finish call never came.
+    base::OneShotTimer crawl_safety;
+
     base::WeakPtrFactory<Challenge> weak_factory{this};  // must stay last
   };
 
@@ -220,6 +243,23 @@ class CaptchaRegistry {
                 CaptchaExecResult result);
   void OnSolveDeadline(base::WeakPtr<Challenge> challenge, uint64_t attempt);
   void OnWaiterExpired(int64_t waiter_id);
+
+  // --- Crawl session (sample / finish) ---------------------------------------
+  void OnCrawlRechecked(base::WeakPtr<Challenge> challenge,
+                        uint64_t attempt,
+                        const CaptchaCrawlMath& plan,
+                        RecheckResult rechecked);
+  void OnCrawlStarted(base::WeakPtr<Challenge> challenge,
+                      uint64_t attempt,
+                      CaptchaExecResult result);
+  void OnCrawlSafetyTimeout(base::WeakPtr<Challenge> challenge,
+                            uint64_t attempt);
+  // True while any challenge holds a crawl session (sampling, parked or
+  // finishing): the tools admit one session at a time.
+  bool AnyCrawlActive() const;
+  // Drops the crawl bookkeeping of `challenge` (timer stopped, flags and
+  // samples cleared). Never releases the press: Cancel()/Finish() do that.
+  void ClearCrawl(Challenge* challenge);
 
   Challenge* FindLiveChallenge(content::WebContents* contents,
                                const std::string& frame_key,

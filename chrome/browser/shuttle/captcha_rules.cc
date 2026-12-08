@@ -697,4 +697,43 @@ std::optional<CaptchaSlideMath> BuildSlidePlan(double slide_x_proportion,
   return plan;
 }
 
+std::optional<CaptchaCrawlMath> BuildCrawlPlan(double background_width,
+                                               double handle_width,
+                                               double handle_center_x,
+                                               double handle_center_y,
+                                               double track_width,
+                                               double requested_limit_px,
+                                               double requested_step_px) {
+  if (!std::isfinite(background_width) || background_width <= 0.0 ||
+      !std::isfinite(handle_width) || handle_width < 0.0 ||
+      !std::isfinite(track_width) || track_width <= 0.0 ||
+      !std::isfinite(handle_center_x) || !std::isfinite(handle_center_y)) {
+    return std::nullopt;
+  }
+  const double max_px =
+      std::min(track_width - handle_width, background_width * 0.85);
+  if (!(max_px >= 1.0)) {
+    return std::nullopt;  // no room to sample
+  }
+  CaptchaCrawlMath plan;
+  plan.from_x = handle_center_x;
+  plan.from_y = handle_center_y;
+  plan.limit_px = (std::isfinite(requested_limit_px) &&
+                   requested_limit_px > 0.0)
+                      ? std::clamp(requested_limit_px, 1.0, max_px)
+                      : max_px;
+  plan.step_px = (std::isfinite(requested_step_px) && requested_step_px > 0.0)
+                     ? std::clamp(requested_step_px, 1.0, 50.0)
+                     : 3.0;
+  return plan;
+}
+
+double CrawlProportion(double center, double box_origin, double box_size) {
+  if (!std::isfinite(center) || !std::isfinite(box_origin) ||
+      !std::isfinite(box_size) || box_size <= 0.0) {
+    return 0.0;
+  }
+  return std::round((center - box_origin) / box_size * 1e4) / 1e4;
+}
+
 }  // namespace shuttle

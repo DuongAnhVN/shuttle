@@ -80,6 +80,7 @@
 #include "base/functional/bind.h"
 #include "base/json/string_escape.h"
 #include "base/memory/raw_ptr.h"
+#include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
@@ -111,6 +112,16 @@ constexpr int kMaxVerifyErrors = 3;
 constexpr double kCoordLimit = 16384.0;
 constexpr int kMaxMoves = 200;
 constexpr int kMaxHoldMs = 5000;
+
+// Crawl mode (sample-captcha-trajectory): the press..park cap, the plan
+// bounds the executor enforces on its own (the registry clamps to the
+// collected geometry first) and the hard sample-count bound that keeps a
+// pathological step/limit pair from running forever.
+constexpr base::TimeDelta kMaxCrawlTime = base::Seconds(30);
+constexpr double kMaxCrawlLimitPx = 1200.0;
+constexpr double kMaxCrawlStepPx = 50.0;
+constexpr int kMaxCrawlDelayMs = 500;
+constexpr int kMaxCrawlSamples = 1024;
 
 // The same isolated world the collector reads the page from:
 // content::ISOLATED_WORLD_ID_CONTENT_END (= 1), justified in detail in
@@ -250,6 +261,32 @@ bool MentionsExpiry(std::string_view lower_text) {
   return false;
 }
 
+// The crawl's per-step read (sample-captcha-trajectory): the piece centre in
+// the frame viewport and its inline rotation. The selector is data, exactly
+// like the collector's: one JSON string literal handed to querySelector
+// inside try/catch, never concatenated as code.
+std::string BuildCrawlSampleScript(std::string_view piece_selector) {
+  return "(() => { /*captcha-crawl-sample*/\n  const SEL = " +
+         JsonQuote(piece_selector) + R"JS(;
+  let el = null;
+  try { el = document.querySelector(SEL); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!el) return { ok: false, error: 'missing' };
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 0) || !(r.height > 0)) return { ok: false, error: 'hidden' };
+  let rot = 0;
+  const t = (el.style && el.style.transform) || '';
+  const m = /rotate\(\s*(-?\d+(?:\.\d+)?)deg\s*\)/.exec(t);
+  if (m) {
+    rot = parseFloat(m[1]);
+  } else {
+    const rp = (el.style && el.style.rotate) || '';
+    const m2 = /(-?\d+(?:\.\d+)?)deg/.exec(rp);
+    if (m2) rot = parseFloat(m2[1]);
+  }
+  return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, rot };
+})())JS";
+}
+
 }  // namespace
 
 CaptchaVerifySpec::CaptchaVerifySpec() = default;
@@ -366,6 +403,12 @@ void CaptchaExecutor::Run(
   }
 
   // Map the frame-viewport coordinate space onto the target widget (see the
+  // file note), then start the gesture.
+  BeginMapping();
+}
+
+void CaptchaExecutor::BeginMapping() {
+  // Map the frame-viewport coordinate space onto the target widget (see the
   // file note): main frame and out-of-process guest frames need no offset; a
   // same-process child first reads the iframe-chain offset from the page.
   content::RenderFrameHost* widget_root = frame_;
@@ -387,7 +430,11 @@ void CaptchaExecutor::Run(
 
   if (depth == 0) {
     offset_ready_ = true;
-    StartGesture();
+    if (mode_ == Mode::kCrawl) {
+      StartCrawl();
+    } else {
+      StartGesture();
+    }
     return;
   }
   frame_->ExecuteJavaScriptInIsolatedWorld(
@@ -423,7 +470,300 @@ void CaptchaExecutor::OnFrameOffset(base::Value value) {
   offset_x_ = *x;
   offset_y_ = *y;
   offset_ready_ = true;
-  StartGesture();
+  if (mode_ == Mode::kCrawl) {
+    StartCrawl();
+  } else {
+    StartGesture();
+  }
+}
+
+void CaptchaExecutor::RunCrawl(
+    const CaptchaCrawlPlan& plan,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (started_) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = "this executor has already run";
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+    return;
+  }
+  started_ = true;
+  mode_ = Mode::kCrawl;
+  callback_ = std::move(callback);
+  crawl_ = plan;
+  t0_ = base::TimeTicks::Now();
+  const base::TimeTicks cap = t0_ + kMaxCrawlTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - t0_, this,
+                  &CaptchaExecutor::OnWatchdog);
+  if (cancel_before_run_) {
+    Finish("error", "cancelled",
+           base::StrCat({"cancelled before RunCrawl(): ", pre_cancel_reason_}));
+    return;
+  }
+  if (!frame_ || !web_contents() || !frame_->IsRenderFrameLive()) {
+    Finish("error", "execute-failed", "no live frame for this executor");
+    return;
+  }
+  if (!CoordsOk(crawl_.from_x, crawl_.from_y)) {
+    Finish("error", "bad-plan",
+           "the press point is not a finite viewport coordinate within 16384");
+    return;
+  }
+  if (!std::isfinite(crawl_.limit_px) || crawl_.limit_px < 1.0 ||
+      crawl_.limit_px > kMaxCrawlLimitPx) {
+    Finish("error", "bad-plan", "limitPx is outside 1..1200");
+    return;
+  }
+  if (!std::isfinite(crawl_.step_px) || crawl_.step_px < 1.0 ||
+      crawl_.step_px > kMaxCrawlStepPx) {
+    Finish("error", "bad-plan", "stepPx is outside 1..50");
+    return;
+  }
+  if (crawl_.hold_ms < 0 || crawl_.hold_ms > kMaxHoldMs) {
+    Finish("error", "bad-plan", "hold_ms is outside 0..5000");
+    return;
+  }
+  if (crawl_.step_delay_ms < 0 || crawl_.step_delay_ms > kMaxCrawlDelayMs) {
+    Finish("error", "bad-plan", "step_delay_ms is outside 0..500");
+    return;
+  }
+  if (crawl_.piece_selector.empty()) {
+    Finish("error", "bad-plan", "no piece selector to sample");
+    return;
+  }
+  // Fail fast instead of walking into the sample bound: limit/step + 1 reads
+  // (the origin counts) must fit the catalog of one session.
+  const double planned_samples =
+      std::ceil(crawl_.limit_px / crawl_.step_px) + 1.0;
+  if (planned_samples > kMaxCrawlSamples) {
+    Finish("error", "bad-plan",
+           base::StrCat({"limitPx/stepPx needs ",
+                         base::NumberToString(planned_samples),
+                         " samples, more than ",
+                         base::NumberToString(kMaxCrawlSamples)}));
+    return;
+  }
+  if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
+    Finish("stale", "deadline-exceeded",
+           base::StrCat({"the deadline had passed ",
+                         base::NumberToString((base::TimeTicks::Now() -
+                                               deadline)
+                                                  .InMillisecondsF()),
+                         " ms before RunCrawl()"}));
+    return;
+  }
+  BeginMapping();
+}
+
+void CaptchaExecutor::StartCrawl() {
+  if (finished_) {
+    return;
+  }
+  crawl_px_ = 0;
+  crawl_step_index_ = 0;
+  crawl_samples_.clear();
+  // The same two events Run() opens with (a move onto the handle, then the
+  // press), so the pointer never jumps; only one origin read follows the
+  // settle.
+  if (!SendMouseEvent(GestureAction::Kind::kMove, /*button_down=*/false,
+                      crawl_.from_x, crawl_.from_y, 0) ||
+      !SendMouseEvent(GestureAction::Kind::kDown, /*button_down=*/true,
+                      crawl_.from_x, crawl_.from_y, 1)) {
+    Finish("error", "execute-failed",
+           "the frame widget died before the press was delivered");
+    return;
+  }
+  acted_ = true;
+  press_open_ = true;
+  press_at_ = base::TimeTicks::Now();
+  CrawlNext();
+}
+
+void CaptchaExecutor::CrawlNext() {
+  if (finished_) {
+    return;
+  }
+  if (base::TimeTicks::Now() >= hard_stop_) {
+    DeadlineExceeded();
+    return;
+  }
+  if (crawl_step_index_ > 0) {
+    if (static_cast<int>(crawl_samples_.size()) >= kMaxCrawlSamples) {
+      Finish("error", "crawl-too-long",
+             base::StrCat({"the crawl needs more than ",
+                           base::NumberToString(kMaxCrawlSamples),
+                           " samples (limitPx=",
+                           base::NumberToString(crawl_.limit_px),
+                           ", stepPx=", base::NumberToString(crawl_.step_px),
+                           ")"}));
+      return;
+    }
+    const double px =
+        std::min(crawl_step_index_ * crawl_.step_px, crawl_.limit_px);
+    if (!SendMouseEvent(GestureAction::Kind::kMove, /*button_down=*/true,
+                        crawl_.from_x + px, crawl_.from_y, 0)) {
+      // No verdict to follow here: the next read would address a dead
+      // document, so the crawl ends (Finish releases what is still open).
+      Finish("error", "execute-failed",
+             base::StrCat({"the frame widget died mid-crawl (events=",
+                           base::NumberToString(events_sent_), ")"}));
+      return;
+    }
+    crawl_px_ = px;
+  }
+  crawl_read_px_ = crawl_px_;
+  const base::TimeDelta settle =
+      crawl_step_index_ == 0 ? base::Milliseconds(crawl_.hold_ms)
+                             : base::Milliseconds(crawl_.step_delay_ms);
+  const base::TimeDelta left = hard_stop_ - base::TimeTicks::Now();
+  timer_.Start(FROM_HERE,
+               std::min(settle, std::max(base::TimeDelta(), left)), this,
+               &CaptchaExecutor::CrawlRead);
+}
+
+void CaptchaExecutor::CrawlRead() {
+  if (finished_) {
+    return;
+  }
+  if (base::TimeTicks::Now() >= hard_stop_) {
+    DeadlineExceeded();
+    return;
+  }
+  if (!frame_) {
+    Finish("error", "execute-failed", "the frame died during the crawl");
+    return;
+  }
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(BuildCrawlSampleScript(crawl_.piece_selector)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnCrawlSample,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnCrawlSample(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const std::optional<double> x = dict ? dict->FindDouble("x") : std::nullopt;
+  const std::optional<double> y = dict ? dict->FindDouble("y") : std::nullopt;
+  if (!ok || !x || !y || !std::isfinite(*x) || !std::isfinite(*y)) {
+    // A trajectory without the piece is worthless: release and report.
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", "sample-failed",
+           base::StrCat({"the piece could not be read at px=",
+                         base::NumberToString(crawl_read_px_), " (",
+                         why ? *why : std::string("no reply"), ")"}));
+    return;
+  }
+  CaptchaCrawlSample sample;
+  sample.px = crawl_read_px_;
+  sample.center_x = *x;
+  sample.center_y = *y;
+  const std::optional<double> rotation = dict->FindDouble("rot");
+  sample.rotation_deg =
+      (rotation && std::isfinite(*rotation)) ? *rotation : 0.0;
+  crawl_samples_.push_back(sample);
+  if (crawl_read_px_ + 1e-9 >= crawl_.limit_px) {
+    ParkCrawl();
+    return;
+  }
+  ++crawl_step_index_;
+  timer_.Start(FROM_HERE, base::TimeDelta(), this,
+               &CaptchaExecutor::CrawlNext);
+}
+
+void CaptchaExecutor::ParkCrawl() {
+  timer_.Stop();
+  // No watchdog while parked: the wait for finish-captcha-crawl is a caller
+  // decision, not a stuck gesture. The registry owns the abandoned-press
+  // timeout and maps it to Cancel(), which releases the button.
+  watchdog_.Stop();
+  crawl_parked_ = true;
+  execute_ms_ = (base::TimeTicks::Now() - press_at_).InMilliseconds();
+  execute_measured_ = true;
+  const int sample_count = static_cast<int>(crawl_samples_.size());
+  CaptchaExecResult result;
+  result.outcome = "parked";  // internal: the run continues
+  result.acted = acted_;
+  result.execute_ms = execute_ms_;
+  result.last_px = crawl_px_;
+  result.samples = std::move(crawl_samples_);
+  result.detail = base::StrCat({"events=", base::NumberToString(events_sent_),
+                                " samples=",
+                                base::NumberToString(sample_count)});
+  pending_result_ = std::move(result);
+  PostPendingResult();
+}
+
+void CaptchaExecutor::FinishCrawl(
+    double target_px,
+    const CaptchaVerifySpec& verify,
+    base::TimeDelta verify_timeout,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto fail = [&callback](std::string detail) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = std::move(detail);
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+  };
+  if (!started_ || finished_ || mode_ != Mode::kCrawl || !crawl_parked_ ||
+      callback_) {
+    fail("no parked crawl to finish");
+    return;
+  }
+  crawl_parked_ = false;
+  callback_ = std::move(callback);
+  verify_ = verify;
+  verify_timeout_ = verify_timeout;
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const base::TimeTicks cap = now + kMaxRunTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - now, this,
+                  &CaptchaExecutor::OnWatchdog);
+
+  // The human-like ending: two swing passes around the target with a
+  // shrinking amplitude, a small +3 px overshoot back to it, then the pause
+  // and the release at the target. Bounded: 6 moves + 1 release, every point
+  // inside the sampled track range.
+  const double target =
+      std::isfinite(target_px) ? std::clamp(target_px, 0.0, crawl_.limit_px)
+                               : crawl_.limit_px;
+  const double max_x = crawl_.from_x + crawl_.limit_px;
+  const double y = crawl_.from_y;
+  auto at = [&](double px) {
+    return std::clamp(crawl_.from_x + px, crawl_.from_x, max_x);
+  };
+  actions_.clear();
+  action_index_ = 0;
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target - 12.0), y, base::TimeDelta()});
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target + 12.0), y, kStepDelay});
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target - 6.0), y, kStepDelay});
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target + 6.0), y, kStepDelay});
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target + 3.0), y, kStepDelay});
+  actions_.push_back(
+      {GestureAction::Kind::kMove, at(target), y, base::Milliseconds(
+                                                   base::RandInt(900, 1600))});
+  actions_.push_back({GestureAction::Kind::kUp, at(target), y,
+                      base::TimeDelta()});
+  timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
 }
 
 void CaptchaExecutor::StartGesture() {
@@ -814,6 +1154,10 @@ void CaptchaExecutor::Finish(const std::string& outcome,
   // default-injected null during RenderFrameHost::TearDownMojoConnection,
   // right after this notification).
   pending_result_ = std::move(result);
+  PostPendingResult();
+}
+
+void CaptchaExecutor::PostPendingResult() {
   has_pending_result_ = true;
   content::GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE, base::BindOnce(&CaptchaExecutor::DeliverResult,
@@ -825,6 +1169,12 @@ void CaptchaExecutor::DeliverResult() {
     return;  // the destructor already dropped it
   }
   has_pending_result_ = false;
+  if (!callback_) {
+    // A parked crawl has no caller waiting (its park report was already
+    // delivered, and the registry ends the session through Cancel): the run
+    // just ends. Nothing to answer.
+    return;
+  }
   base::OnceCallback<void(CaptchaExecResult)> callback = std::move(callback_);
   callback_ = base::OnceCallback<void(CaptchaExecResult)>();
   CaptchaExecResult result = std::move(pending_result_);
@@ -868,6 +1218,13 @@ void CaptchaExecutor::RenderFrameDeleted(
   frame_ = nullptr;
   if (!started_ || finished_) {
     return;  // no callback to run yet; a finished run is already reported
+  }
+  if (crawl_parked_) {
+    // A parked crawl has no verdict to read: the press died with the widget.
+    // The registry's safety timer ends the session (Cancel/release) and the
+    // next finish call reports the failure.
+    press_open_ = false;
+    return;
   }
   if (!acted_) {
     // Nothing reached the page: the widget is gone, its button state died

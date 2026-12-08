@@ -161,6 +161,27 @@ void SolveCaptchaChallengeTool(const ToolContext& context,
   CaptchaRegistry::Get().SolveChallenge(args, std::move(callback));
 }
 
+void SampleCaptchaTrajectoryTool(const ToolContext& context,
+                                 const base::DictValue& args,
+                                 ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // Argument validation and the freshness recheck live in the registry (the
+  // same place SolveChallenge does them).
+  CaptchaRegistry::Get().SampleCaptchaTrajectory(args, std::move(callback));
+}
+
+void FinishCaptchaCrawlTool(const ToolContext& context,
+                            const base::DictValue& args,
+                            ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* challenge_id = args.FindString("challengeId");
+  if (!challenge_id || challenge_id->empty()) {
+    std::move(callback).Run(BadArgument("challengeId is required"));
+    return;
+  }
+  CaptchaRegistry::Get().FinishCaptchaCrawl(args, std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {

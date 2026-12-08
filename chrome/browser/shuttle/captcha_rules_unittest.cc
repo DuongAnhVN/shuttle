@@ -4,6 +4,7 @@
 
 #include "chrome/browser/shuttle/captcha_rules.h"
 
+#include <cmath>
 #include <string>
 #include <string_view>
 
@@ -296,6 +297,71 @@ TEST(CaptchaRulesPlanTest, ContractMaths) {
   EXPECT_FALSE(
       BuildSlidePlan(0.5, 0.0, 50.0, 40.0, 140.0, 20.0, 300.0, false)
           .has_value());
+}
+
+// --- BuildCrawlPlan (sample-captcha-trajectory) ---------------------------------
+
+TEST(CaptchaRulesCrawlTest, PressPointAndDefaultLimit) {
+  // Shopee-like geometry: track 380 wide, handle 60, background 340 wide.
+  // Max travel = min(380 - 60, 0.85 * 340) = min(320, 289) = 289.
+  const std::optional<CaptchaCrawlMath> plan =
+      BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 380.0, 0.0, 0.0);
+  ASSERT_TRUE(plan.has_value());
+  EXPECT_DOUBLE_EQ(plan->from_x, 165.0);
+  EXPECT_DOUBLE_EQ(plan->from_y, 23.5);
+  EXPECT_DOUBLE_EQ(plan->limit_px, 289.0);
+  EXPECT_DOUBLE_EQ(plan->step_px, 3.0);
+
+  // The track travel wins when it is the smaller of the two.
+  const std::optional<CaptchaCrawlMath> track_bound =
+      BuildCrawlPlan(1000.0, 60.0, 10.0, 10.0, 300.0, 0.0, 0.0);
+  ASSERT_TRUE(track_bound.has_value());
+  EXPECT_DOUBLE_EQ(track_bound->limit_px, 240.0);
+}
+
+TEST(CaptchaRulesCrawlTest, RequestedLimitAndStepAreClamped) {
+  // 289 max: an explicit limit above it is clamped, a limit below it is kept.
+  const std::optional<CaptchaCrawlMath> clamped =
+      BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 380.0, 900.0, 0.0);
+  ASSERT_TRUE(clamped.has_value());
+  EXPECT_DOUBLE_EQ(clamped->limit_px, 289.0);
+  const std::optional<CaptchaCrawlMath> kept =
+      BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 380.0, 80.0, 5.0);
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_DOUBLE_EQ(kept->limit_px, 80.0);
+  EXPECT_DOUBLE_EQ(kept->step_px, 5.0);
+  // Steps stay in 1..50 (a 0 step would never advance, a huge one would skip
+  // the trajectory the tool exists to measure).
+  EXPECT_DOUBLE_EQ(
+      BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 380.0, 0.0, 500.0)->step_px,
+      50.0);
+  EXPECT_DOUBLE_EQ(
+      BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 380.0, 0.0, 0.4)->step_px, 1.0);
+}
+
+TEST(CaptchaRulesCrawlTest, UnusableGeometryHasNoPlan) {
+  // Degenerate sizes, non-finite values and a sub-pixel track: nothing to
+  // sample (the tool answers geometry-missing, no input sent).
+  EXPECT_FALSE(BuildCrawlPlan(0.0, 60.0, 165.0, 23.5, 380.0, 0.0, 0.0));
+  EXPECT_FALSE(BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 0.0, 0.0, 0.0));
+  EXPECT_FALSE(BuildCrawlPlan(340.0, 400.0, 165.0, 23.5, 380.0, 0.0, 0.0));
+  EXPECT_FALSE(BuildCrawlPlan(340.0, 60.0, 165.0, 23.5, 60.5, 0.0, 0.0));
+  EXPECT_FALSE(
+      BuildCrawlPlan(std::nan(""), 60.0, 165.0, 23.5, 380.0, 0.0, 0.0));
+  EXPECT_FALSE(
+      BuildCrawlPlan(340.0, 60.0, INFINITY, 23.5, 380.0, 0.0, 0.0));
+}
+
+TEST(CaptchaRulesCrawlTest, ProportionsAreRoundedToWirePrecision) {
+  // Piece centre at x = 100 inside background [20, 20 + 300]: 0.26666.. ->
+  // 0.2667 (1e-4). y = 70 in [40, 40 + 60] -> 0.5.
+  EXPECT_DOUBLE_EQ(CrawlProportion(100.0, 20.0, 300.0), 0.2667);
+  EXPECT_DOUBLE_EQ(CrawlProportion(70.0, 40.0, 60.0), 0.5);
+  // Outside the box is still a finite proportion (the page may overshoot).
+  EXPECT_DOUBLE_EQ(CrawlProportion(0.0, 20.0, 100.0), -0.2);
+  // A degenerate box reports 0, never NaN/inf.
+  EXPECT_DOUBLE_EQ(CrawlProportion(10.0, 20.0, 0.0), 0.0);
+  EXPECT_DOUBLE_EQ(CrawlProportion(std::nan(""), 20.0, 100.0), 0.0);
 }
 
 // --- IsCaptchaControlRole ------------------------------------------------------------

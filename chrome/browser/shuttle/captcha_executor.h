@@ -57,6 +57,21 @@ namespace shuttle {
 // event (suspended/hidden renderer, discarded frame), the executor cannot
 // detect it: `events` in `detail` counts sends, not deliveries, and a
 // "verified" verdict can only be true when the page itself reported it.
+//
+// Crawl mode (sample-captcha-trajectory / finish-captcha-crawl). Run() cannot
+// express "press, sample, keep the button down, decide later": one slide plan
+// moves straight to one target and releases. Crawl mode reuses the same
+// trusted-input path (widget offset/zoom mapping, press bookkeeping, frame
+// survival, the release guarantee) and splits the gesture in two calls:
+//   1. RunCrawl() presses at the handle centre, settles, reads the piece, then
+//      moves in step_px increments up to limit_px, reading the piece after
+//      every step, and reports outcome "parked" with the button STILL DOWN;
+//   2. FinishCrawl() (or Cancel()) ends the run: two shrinking swing passes
+//      around the target, a +3 px overshoot back to it, a 900..1600 ms pause,
+//      then the release and the ordinary verdict wait of Run().
+// While parked no caller is waiting (the sampling result was already
+// delivered), so a run that ends without a FinishCrawl caller reports nothing:
+// the registry owns the abandoned-press timeout and drives Cancel().
 
 // The rule's verdict conditions (contract §1 `success` / `failure`), flattened.
 // An all-empty spec means "no verify": the run ends unconfirmed/no-verify.
@@ -85,6 +100,30 @@ struct CaptchaSlidePlan {
   int hold_ms = 120;  // held-down pause after the press, before the motion
 };
 
+// One crawl sample: the piece read after a step while the button is held
+// (sample-captcha-trajectory).
+struct CaptchaCrawlSample {
+  double px = 0;            // slider travel from the press point, CSS px
+  double center_x = 0;      // piece centre, frame viewport CSS px
+  double center_y = 0;
+  double rotation_deg = 0;  // inline rotate(), 0 when the style has none
+};
+
+// The crawl plan: press at the handle centre, then step the slider right in
+// `step_px` increments up to `limit_px`, reading the piece after every step.
+// The button stays DOWN at the end ("parked"): the caller decides where to
+// release it (FinishCrawl) or abandons the session (Cancel / deadline / tab
+// death, all of which release it).
+struct CaptchaCrawlPlan {
+  double from_x = 0;
+  double from_y = 0;
+  double limit_px = 0;      // last slider displacement, CSS px
+  double step_px = 3;
+  int hold_ms = 150;        // settle after the press, before the origin read
+  int step_delay_ms = 20;   // settle after each step, before the piece read
+  std::string piece_selector;  // data: reaches the page as a JSON literal
+};
+
 struct CaptchaExecResult {
   CaptchaExecResult();
   CaptchaExecResult(const CaptchaExecResult&);
@@ -94,13 +133,20 @@ struct CaptchaExecResult {
   ~CaptchaExecResult();
   // "verified" | "rejected" | "stale" | "expired" | "unconfirmed" |
   // "unsupported" | "error" (contract §2; the executor itself emits
-  // verified/rejected/stale/unconfirmed/error).
+  // verified/rejected/stale/unconfirmed/error), plus the internal "parked"
+  // that RunCrawl reports when the press is still held.
   std::string outcome;
   bool acted = false;     // a mouseDown reached the widget
   bool verified = false;  // true ONLY for outcome "verified"
   std::string reason;     // contract §2 slug ("" for verified)
   int64_t execute_ms = 0;  // gesture time, press..release, not the verdict wait
   std::string detail;      // human-readable notes (events, polls, href, errors)
+  // Crawl mode only: the trajectory read while pressed, the last slider
+  // displacement, and whether this result is the "parked" report (press
+  // still down, the run continues through FinishCrawl) instead of a verdict.
+  std::vector<CaptchaCrawlSample> samples;
+  double last_px = 0;
+  bool parked = false;
 };
 
 class CaptchaExecutor final : public content::WebContentsObserver {
@@ -125,6 +171,30 @@ class CaptchaExecutor final : public content::WebContentsObserver {
            base::TimeDelta verify_timeout,
            base::TimeTicks deadline,
            base::OnceCallback<void(CaptchaExecResult)> callback);
+
+  // Crawl mode, phase 1: press at plan.from_*, step up to plan.limit_px and
+  // read the piece after every step, then park with the button still down.
+  // `callback` runs once, posted, with outcome "parked" (acted, samples,
+  // last_px set) or with a failure that already released the press
+  // (error/execute-failed, stale/deadline-exceeded, unconfirmed/deadline-
+  // exceeded). `deadline` bounds press..park; a null deadline means the 30 s
+  // crawl cap. Refuses like Run(): an already-run executor, a dead frame, a
+  // bad plan, a passed deadline (stale, nothing sent).
+  void RunCrawl(const CaptchaCrawlPlan& plan,
+                base::TimeTicks deadline,
+                base::OnceCallback<void(CaptchaExecResult)> callback);
+
+  // Crawl mode, phase 2: from the parked position, swing around the target,
+  // pause, release AT the target, then verify exactly like Run() (same plan
+  // fields for verify, same verdict window and hard stop). `target_px` is
+  // clamped into [0, plan.limit_px]. Answers error/execute-failed when the
+  // executor is not parked (no RunCrawl, a failed one, an already finished
+  // one, or a second FinishCrawl).
+  void FinishCrawl(double target_px,
+                   const CaptchaVerifySpec& verify,
+                   base::TimeDelta verify_timeout,
+                   base::TimeTicks deadline,
+                   base::OnceCallback<void(CaptchaExecResult)> callback);
 
   // Aborts a run in flight: releases an open press, then answers
   // unconfirmed/cancelled when input was sent, error/cancelled otherwise.
@@ -155,6 +225,17 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   bool SendMouseEvent(GestureAction::Kind kind, bool button_down, double css_x,
                       double css_y, int click_count);
   void ReleasePressed();
+
+  // Crawl mode (see the file note): the shared mapping lookup, then press,
+  // step + read, park; FinishCrawl builds its swing schedule into actions_ and
+  // reuses Tick()/StartVerify().
+  void BeginMapping();  // maps the frame space, then StartGesture/StartCrawl
+  void StartCrawl();
+  void CrawlNext();       // send the next step's move (none for the origin)
+  void CrawlRead();       // read the piece after the step settles
+  void OnCrawlSample(base::Value value);
+  void ParkCrawl();       // deliver the "parked" result, press still down
+  void PostPendingResult();
 
   void Finish(const std::string& outcome, const std::string& reason,
               const std::string& detail);
@@ -199,6 +280,16 @@ class CaptchaExecutor final : public content::WebContentsObserver {
 
   std::vector<GestureAction> actions_;
   size_t action_index_ = 0;
+
+  // Crawl mode state (unused by Run()).
+  enum class Mode { kSlide, kCrawl };
+  Mode mode_ = Mode::kSlide;
+  CaptchaCrawlPlan crawl_;
+  std::vector<CaptchaCrawlSample> crawl_samples_;
+  double crawl_px_ = 0;         // slider displacement reached so far
+  double crawl_read_px_ = 0;    // position of the read in flight
+  int crawl_step_index_ = 0;    // 0 = origin read, 1.. = stepped reads
+  bool crawl_parked_ = false;   // press held, FinishCrawl not called yet
 
   // Coordinates of the last delivered event (widget space inputs, kept in
   // frame CSS px so a release lands where the drag stopped).

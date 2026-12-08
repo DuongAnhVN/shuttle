@@ -1756,6 +1756,31 @@ constexpr Tool kTools[] = {
      "mutating page tools and CDP input on that tab answer "
      "captcha-in-progress. Returns the Outcome.",
      captcha_tools::kSolveCaptchaArgs, &captcha_tools::SolveCaptchaChallengeTool},
+    {"sample-captcha-trajectory",
+     "Press a puzzle-slide handle and SAMPLE its trajectory without releasing "
+     "{challengeId, stateRevision, limitPx?, stepPx?}. Runs the same freshness "
+     "recheck as solve-captcha-challenge (stale answers with no input sent), "
+     "stamps mousedown at the handle centre, settles ~150 ms, then moves in "
+     "stepPx (default 3) increments up to limitPx (default min(track travel, "
+     "0.85 * background width)), waiting ~20 ms per step, and after each step "
+     "reads the piece: {challengeId, pressed:true, samples:[{px, "
+     "pieceCenter:{proportionX, proportionY} (piece centre relative to the "
+     "background box, 1e-4), rotationDeg}], lastPx, limitPx}. The button stays "
+     "DOWN: finish-captcha-crawl releases it. One session at a time (busy); an "
+     "abandoned press is released after 30 s. The tab stays locked meanwhile.",
+     captcha_tools::kSampleCaptchaTrajectoryArgs,
+     &captcha_tools::SampleCaptchaTrajectoryTool},
+    {"finish-captcha-crawl",
+     "Release a pressed crawl at targetPx and verify {challengeId, targetPx?, "
+     "verifyTimeoutMs?, deadlineMs?}. targetPx is clamped to [0, limitPx]; "
+     "absent, the release happens at the current position. The gesture is "
+     "human-like: two swing passes around the target with a shrinking "
+     "amplitude, a ~3 px overshoot back to it, a 900-1600 ms pause, then the "
+     "release at the target and the rule's success/failure verdict. Answers "
+     "the same Outcome as solve-captcha-challenge; no-session without a parked "
+     "crawl of that challenge.",
+     captcha_tools::kFinishCaptchaCrawlArgs,
+     &captcha_tools::FinishCaptchaCrawlTool},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "

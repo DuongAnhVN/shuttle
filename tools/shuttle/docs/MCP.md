@@ -284,8 +284,30 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   failure/success markers. Returns the `Outcome` (`verified|rejected|stale|expired|unconfirmed|unsupported|error`,
   `acted`, `verified`, `reason`, `timings`, `detail`). The mouse button is always released (finish, cancel, deadline,
   frame or tab death).
-- **`cancel-captcha-challenge {challengeId}`**: releases the button, answers the running solve `error/cancelled`,
-  unlocks the tab: `{ok:true, state}`.
+- **`sample-captcha-trajectory {challengeId, stateRevision, limitPx?, stepPx?}`**: the measured flow for widgets whose
+  piece does not move linearly with the handle (Shopee: 80 px of slider turned a 48×48 piece at
+  `translateX 0` into 60×60 at `translateX 81.5`), so no single proportion can land it. Validation and the freshness
+  recheck are the solve's (an older revision or a changed capture answers `stale` with **no input sent**); then the
+  browser presses the handle centre with trusted input, settles ~150 ms, moves in `stepPx` increments (default 3,
+  1..50) up to `limitPx` (default and cap `min(track.width − handle.width, 0.85·background.width)`, 1..1200), waits
+  ~20 ms per step and reads the piece after every step: `{challengeId, pressed:true, samples:[{px,
+  pieceCenter:{proportionX, proportionY}, rotationDeg}], lastPx, limitPx}` (proportions relative to the captured
+  background box, rounded to 1e-4; `rotationDeg` is the piece's inline `rotate()`, else 0). One session is bounded to
+  1024 samples (`limitPx/stepPx + 1`), so a 1 px step over the full track is one session, not a runaway. The button
+  stays **down** — the tab stays locked — and `finish-captcha-crawl` releases it. One session browser-wide (a second
+  call answers `busy`); an abandoned press is released after 30 s (outcome `error`, reason `crawl-timeout`). A failed
+  per-step read releases at once (`sample-failed`); a plan that would need more than 1024 samples is refused before
+  any input (`bad-plan`). The event ring keeps its four types: the sampling start is a `solve-started` with
+  `reason:"crawl"`, and the finish (or its timeout/cancel) produces the usual `solve-finished` with the verdict.
+- **`finish-captcha-crawl {challengeId, targetPx?, verifyTimeoutMs? (default 6000), deadlineMs? (default 15000)}`**:
+  requires a parked crawl of that challenge, else `no-session`. `targetPx` (the solver's `pixelsFromSliderOrigin`) is
+  clamped to `[0, limitPx]`; absent, the release happens where the sampling stopped. Gesture: two swing passes around
+  the target with a shrinking amplitude (12 then 6 px), a ~3 px overshoot back to the target, a 900–1600 ms pause,
+  then the release at the target — then the same verdict wait as `solve-captcha-challenge` and the same `Outcome`
+  (failure checked before success). `timings.totalMs` covers this call; `timings.executeMs` covers press→release, i.e.
+  the whole held gesture including the sampling, which is the truthful timing. The session is cleared either way.
+- **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl included), answers the running
+  solve `error/cancelled`, unlocks the tab: `{ok:true, state}`.
 - **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual
   `RecheckChallenge` source/screenshot paths (`scroll=false`). Does not collect, solve, send input, change challenge
   status/revision or emit events. The request-time detector hook is skipped. Production recheck stays fail-fast;
@@ -316,7 +338,8 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   when its action is click/fill/check/hover) and session CDP
   `Input.*` / `Page.navigate`/`reload`/`goBack`/`goForward` on that tab answer `captcha-in-progress` (with the state);
   `verifying` is reported as `executing`; reads (`snapshot`, `get-text`, `screenshot`, `console`, `errors`, `wait-for`,
-  `find` with action `text`) keep working. Released on
+  `find` with action `text`) keep working. A crawl session holds `executing` from the press until the release, so the
+  sampling and the finish are covered by the same lock. Released on
   finish, cancel, deadline and tab close.
 - **Detection cadence** (documented in `captcha_detector.h`): a debounced pass per load/navigation event plus a
   per-tab timer — 500 ms for 30 s after a candidate (or a load), then 2 s. MutationObserver cannot wake the browser

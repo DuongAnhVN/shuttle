@@ -167,8 +167,9 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
 - **Own code:** `chrome/browser/shuttle/captcha_rules.{h,cc}` (strict parser, host/path matching, JSON-literal
   escaping, the contract's slide-plan maths; pure, unit tested), `captcha_detector.{h,cc}` (per-tab
   `WebContentsObserver`), `captcha_registry.{h,cc}` (browser-wide snapshot, challenges + digest, event ring, waiters,
-  tab lock, solve orchestration), `captcha_tools.{h,cc}` (the seven MCP tools), `captcha_collector.{h,cc}` and
-  `captcha_executor.{h,cc}` (capture and trusted drag, lane N-B).
+  tab lock, solve orchestration), `captcha_tools.{h,cc}` (the CAPTCHA MCP tools),
+  `captcha_collector.{h,cc}` and `captcha_executor.{h,cc}` (capture, trusted drag and the
+  press-sample-release crawl, lane N-B).
 - **Upstream touch points:** none. The additive wiring is inside fork-owned files (`mcp_tools.cc`, `page_tools.cc`,
   `session_cdp_filter.cc`, `shuttle_service.cc`, `BUILD.gn`); the isolated-world id is
   `content::ISOLATED_WORLD_ID_CONTENT_END` (the public API CHECKs `world_id <= ISOLATED_WORLD_ID_MAX`, so the Chrome
@@ -183,6 +184,16 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   never compared in production or diagnostic mode - a pulsing control can no longer answer `stale`/`image-changed`
   before a solve. The diagnostic tool reports them with `control:true` and `encodedBytesEqual:null` rather than
   claiming an equality it did not check.
+- **Crawl (`sample-captcha-trajectory` + `finish-captcha-crawl`):** the piece of a puzzle-slide widget does not
+  necessarily move linearly with the handle (measured live on Shopee: 80 px of slider took a 48x48 piece at
+  `translateX 0` to 60x60 at `translateX 81.5`, `translateY 23.4 -> 69.8`), so one proportion cannot land it. The
+  browser presses the handle with trusted input, steps `stepPx` (default 3) up to `limitPx` (default and cap
+  `min(track.width - handle.width, 0.85 * background.width)`), reads the piece after every step (centre relative to
+  the captured background box at 1e-4, plus the piece's inline `rotate()`), and answers the trajectory with the
+  button still down (tab locked). The solver's `pixelsFromSliderOrigin` then goes to `finish-captcha-crawl`, which
+  swings twice around it with a shrinking amplitude, overshoots 3 px back to it, pauses 0.9-1.6 s, releases at it and
+  verifies exactly like a solve. One session browser-wide, at most 1024 samples, and an abandoned press is released
+  after 30 s.
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

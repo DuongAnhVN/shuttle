@@ -578,6 +578,7 @@ void ShuttleService::HandleMcpRequest(const std::string& host,
       "set-captcha-rules", "get-captcha-rules", "probe-captcha",
       "wait-captcha-events", "get-captcha-challenge",
       "solve-captcha-challenge", "cancel-captcha-challenge",
+      "sample-captcha-trajectory", "finish-captcha-crawl",
       "diagnose-captcha-recheck"};
   if (BrowserProfileRouter::Get() && !admin &&
       std::ranges::find(kBrowserWideCaptchaTools, *name) !=
