@@ -232,11 +232,13 @@ struct CaptchaExecResult {
   std::string stop_reason;
   // Program mode only (ITEM 6): the park report, the read steps' numeric
   // entries (the same shape as read-captcha-elements) and the bounding box of
-  // the gesture points (frame viewport CSS px).
+  // the gesture points (frame viewport CSS px). A read entry is stored as its
+  // compact JSON object string - base::DictValue is move-only, and keeping the
+  // raw dicts here would make this result's copy constructor ill-formed.
   bool program_parked = false;
   int program_last_index = -1;
   int program_steps = 0;
-  std::vector<base::DictValue> program_reads;
+  std::vector<std::string> program_reads;
   double program_box_min_x = 0;
   double program_box_min_y = 0;
   double program_box_max_x = 0;
@@ -457,7 +459,8 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   bool program_parked_ = false;
   bool program_resume_ = false;
   int program_last_index_ = -1;
-  std::vector<base::DictValue> program_reads_;
+  // One compact JSON object per read element (see CaptchaExecResult).
+  std::vector<std::string> program_reads_;
   double program_box_min_x_ = 0;
   double program_box_min_y_ = 0;
   double program_box_max_x_ = 0;

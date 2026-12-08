@@ -12,6 +12,7 @@
 
 #include "base/check_op.h"
 #include "base/functional/bind.h"
+#include "base/json/json_reader.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/rand_util.h"
@@ -1995,8 +1996,14 @@ void CaptchaRegistry::OnProgramResult(base::WeakPtr<Challenge> challenge,
       return;
     }
     base::ListValue reads;
-    for (base::DictValue& entry : result.program_reads) {
-      reads.Append(std::move(entry));
+    for (const std::string& entry_json : result.program_reads) {
+      // Each entry is the compact JSON object the executor serialized (the
+      // numeric read shape); parse it once for the reply array.
+      std::optional<base::Value> entry =
+          base::JSONReader::Read(entry_json, base::JSON_PARSE_RFC);
+      if (entry) {
+        reads.Append(std::move(*entry));
+      }
     }
     base::DictValue value;
     value.Set("challengeId", ch->id);

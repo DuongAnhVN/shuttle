@@ -78,6 +78,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/json/json_writer.h"
 #include "base/json/string_escape.h"
 #include "base/memory/raw_ptr.h"
 #include "base/rand_util.h"
@@ -1409,20 +1410,22 @@ void CaptchaExecutor::OnProgramRead(
     return;
   }
   for (const CaptchaElementRef& ref : *result) {
+    base::DictValue entry;
+    entry.Set("selectorIndex", ref.selector_index);
+    entry.Set("index", ref.index);
+    entry.Set("count", ref.count);
+    entry.Set("rect", base::DictValue()
+                          .Set("x", ref.box.x)
+                          .Set("y", ref.box.y)
+                          .Set("w", ref.box.width)
+                          .Set("h", ref.box.height));
+    entry.Set("angleDeg", ref.angle_deg);
+    entry.Set("visible", ref.visible);
+    entry.Set("canvasHash", ref.canvas_hash);
+    entry.Set("imgSrcLen", ref.img_src_len);
+    // One compact JSON object: the result stays copyable (ITEM 6 build fix).
     program_reads_.push_back(
-        base::DictValue()
-            .Set("selectorIndex", ref.selector_index)
-            .Set("index", ref.index)
-            .Set("count", ref.count)
-            .Set("rect", base::DictValue()
-                             .Set("x", ref.box.x)
-                             .Set("y", ref.box.y)
-                             .Set("w", ref.box.width)
-                             .Set("h", ref.box.height))
-            .Set("angleDeg", ref.angle_deg)
-            .Set("visible", ref.visible)
-            .Set("canvasHash", ref.canvas_hash)
-            .Set("imgSrcLen", ref.img_src_len));
+        base::WriteJson(base::Value(std::move(entry))).value_or("{}"));
   }
   ++action_index_;
   if (action_index_ >= actions_.size()) {
