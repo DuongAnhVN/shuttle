@@ -830,6 +830,143 @@ TEST(CaptchaRulesProgramTest, VerifyOverrideUsesTheRuleShape) {
       ParseDict(R"({"success":"ok"})"), &success, &failure, &error));
 }
 
+// --- Widget discovery (discover-captcha-widget) ---------------------------------------
+
+TEST(CaptchaRulesDiscoveryTest, StableSelectorOrder) {
+  // A unique id wins.
+  CaptchaSelectorParts by_id;
+  by_id.tag = "div";
+  by_id.id = "captcha-verify-container-main-page";
+  by_id.id_unique = true;
+  by_id.classes = {"cap-absolute", "cap-verify"};
+  by_id.unique_class = "cap-verify";
+  by_id.nth_of_type = 3;
+  EXPECT_EQ(CaptchaStableSelector(by_id),
+            "#captcha-verify-container-main-page");
+  // Then tag.<first unique class>.
+  CaptchaSelectorParts by_class;
+  by_class.tag = "IMG";
+  by_class.classes = {"cap-absolute", "cap-bg"};
+  by_class.unique_class = "cap-bg";
+  EXPECT_EQ(CaptchaStableSelector(by_class), "img.cap-bg");
+  // Then tag.<first class>:nth-of-type(n) (no unique class).
+  CaptchaSelectorParts by_nth;
+  by_nth.tag = "div";
+  by_nth.classes = {"tile"};
+  by_nth.nth_of_type = 4;
+  EXPECT_EQ(CaptchaStableSelector(by_nth), "div.tile:nth-of-type(4)");
+  // Then tag:nth-of-type(n) when there is no class at all.
+  CaptchaSelectorParts by_tag;
+  by_tag.tag = "button";
+  by_tag.nth_of_type = 2;
+  EXPECT_EQ(CaptchaStableSelector(by_tag), "button:nth-of-type(2)");
+  // A non-unique id is not used.
+  CaptchaSelectorParts non_unique_id = by_id;
+  non_unique_id.id_unique = false;
+  EXPECT_EQ(CaptchaStableSelector(non_unique_id), "div.cap-verify");
+}
+
+TEST(CaptchaRulesDiscoveryTest, SelectorIdentifiersAreEscaped) {
+  EXPECT_EQ(CaptchaCssEscapeIdent("cap-verify_2"), "cap-verify_2");
+  EXPECT_EQ(CaptchaCssEscapeIdent("123"), "\\31 23");
+  EXPECT_EQ(CaptchaCssEscapeIdent("a:b"), "a\\3a b");
+  EXPECT_EQ(CaptchaCssEscapeIdent("a.b"), "a\\2e b");
+  EXPECT_EQ(CaptchaCssEscapeIdent(""), "");
+}
+
+TEST(CaptchaRulesDiscoveryTest, RoleGuess) {
+  // A Shopee-like widget: 340x400 container at (100, 100).
+  CaptchaDiscoveryBox container;
+  container.x = 100;
+  container.y = 100;
+  container.width = 340;
+  container.height = 400;
+  std::vector<CaptchaRoleCandidate> elements;
+  // background: big image at the top.
+  CaptchaRoleCandidate background;
+  background.kind = CaptchaDiscoveryKind::kImage;
+  background.box = {110, 120, 300, 200};
+  elements.push_back(background);
+  // piece: overlapping image.
+  CaptchaRoleCandidate piece;
+  piece.kind = CaptchaDiscoveryKind::kImage;
+  piece.box = {140, 150, 60, 60};
+  elements.push_back(piece);
+  // track: wide parent of the handle.
+  CaptchaRoleCandidate track;
+  track.kind = CaptchaDiscoveryKind::kElement;
+  track.box = {110, 440, 300, 20};
+  elements.push_back(track);
+  // handle: pointer element in the lower third, parent = the track.
+  CaptchaRoleCandidate handle;
+  handle.kind = CaptchaDiscoveryKind::kElement;
+  handle.box = {110, 440, 40, 20};
+  handle.cursor = "grab";
+  handle.parent_index = 2;
+  elements.push_back(handle);
+  // unrelated element.
+  elements.push_back(CaptchaRoleCandidate());
+  const std::vector<std::string> roles =
+      CaptchaGuessRoles(container, elements);
+  ASSERT_EQ(roles.size(), 5u);
+  EXPECT_EQ(roles[0], "background");
+  EXPECT_EQ(roles[1], "piece");
+  EXPECT_EQ(roles[2], "track");
+  EXPECT_EQ(roles[3], "handle");
+  EXPECT_EQ(roles[4], "other");
+}
+
+TEST(CaptchaRulesDiscoveryTest, RoleGuessGuards) {
+  CaptchaDiscoveryBox container;
+  container.x = 0;
+  container.y = 0;
+  container.width = 300;
+  container.height = 300;
+  // A pointer element in the TOP third is not a handle.
+  std::vector<CaptchaRoleCandidate> top;
+  CaptchaRoleCandidate pointer;
+  pointer.box = {10, 10, 40, 20};
+  pointer.cursor = "pointer";
+  top.push_back(pointer);
+  EXPECT_EQ(CaptchaGuessRoles(container, top)[0], "other");
+  // A handle whose parent is not wide enough is not a track.
+  std::vector<CaptchaRoleCandidate> narrow;
+  CaptchaRoleCandidate parent;
+  parent.box = {0, 200, 150, 40};
+  narrow.push_back(parent);
+  CaptchaRoleCandidate handle;
+  handle.box = {0, 200, 40, 20};
+  handle.cursor = "grab";
+  handle.parent_index = 0;
+  narrow.push_back(handle);
+  const std::vector<std::string> narrow_roles =
+      CaptchaGuessRoles(container, narrow);
+  EXPECT_EQ(narrow_roles[0], "other");
+  EXPECT_EQ(narrow_roles[1], "handle");
+  // A small image is not a background, and a non-overlapping image is not a
+  // piece.
+  std::vector<CaptchaRoleCandidate> small;
+  CaptchaRoleCandidate tiny;
+  tiny.kind = CaptchaDiscoveryKind::kCanvas;
+  tiny.box = {10, 10, 40, 40};
+  small.push_back(tiny);
+  CaptchaRoleCandidate big;
+  big.kind = CaptchaDiscoveryKind::kImage;
+  big.box = {10, 10, 80, 80};
+  small.push_back(big);
+  CaptchaRoleCandidate apart;
+  apart.kind = CaptchaDiscoveryKind::kImage;
+  apart.box = {200, 10, 80, 80};
+  small.push_back(apart);
+  const std::vector<std::string> small_roles =
+      CaptchaGuessRoles(container, small);
+  EXPECT_EQ(small_roles[0], "other");       // too small to be a background
+  EXPECT_EQ(small_roles[1], "background");  // the first big enough image
+  EXPECT_EQ(small_roles[2], "other");       // does not overlap the background
+  // No elements: no roles.
+  EXPECT_TRUE(CaptchaGuessRoles(container, {}).empty());
+}
+
 // --- CaptchaRateAllow (ITEM 4/5 caps) -------------------------------------------------
 
 TEST(CaptchaRulesRateTest, SlidingWindowCapsAndRecovers) {

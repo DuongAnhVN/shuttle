@@ -234,6 +234,13 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   the release and the verdict. Caps: <=300 steps, <=15 s active per stretch, <=30 s parked (`gesture-timeout`),
   one active gesture browser-wide, <=3 admitted attempts per challenge per 10 min (`attempt-cap`). A VLOG-only audit
   ring records caller class (`admin`/`scoped`), rule identity, tool, step count, point bounding box and outcome.
+- **Widget discovery (`discover-captcha-widget`):** read-only reconnaissance of a tab with no rule yet. It scans the
+  main frame and every reachable child frame for candidate containers (id/class keywords or fixed/absolute overlays
+  containing media or a pointer affordance), scores them (media + pointer + plausible size + near centre) and, for the
+  top candidates, generates a verified-unique selector (`#id`, else `tag.class`, else `:nth-of-type`, else a short
+  ancestor path), a box and up to 12 notable descendants with a role guess (background/piece/handle/track/other).
+  Numbers, selectors and short tokens only; no input, no events, ≤5 calls/minute per tab. The selector generator and
+  the role guesser are pure, unit-tested functions in `captcha_rules` (reused by the Manager).
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

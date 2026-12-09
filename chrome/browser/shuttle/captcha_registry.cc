@@ -2031,6 +2031,71 @@ void CaptchaRegistry::OnProgramSafetyTimeout(
   AbortSolve(ch, "gesture-timeout", "captured");
 }
 
+void CaptchaRegistry::DiscoverWidget(const base::DictValue& args,
+                                     ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* target = args.FindString("targetId");
+  if (!target || target->empty()) {
+    std::move(callback).Run(
+        ToolResult::Error("discover-captcha-widget needs {targetId}"));
+    return;
+  }
+  const int max_candidates =
+      std::clamp(args.FindInt("maxCandidates").value_or(3), 1, 8);
+  content::WebContents* contents = SessionManager::FindTab(*target);
+  if (!contents) {
+    std::move(callback).Run(
+        ToolResult::Error("tab-not-found: " + *target));
+    return;
+  }
+  content::RenderFrameHost* main = contents->GetPrimaryMainFrame();
+  if (!main || !main->IsRenderFrameLive()) {
+    std::move(callback).Run(ToolResult::Error("frame-gone"));
+    return;
+  }
+  // Read-only, but never in the middle of a solve/crawl/program (the tab lock)
+  // or while another discovery of the same tab is still running.
+  if (!LockStatusOf(contents).empty() || discover_in_flight_.contains(*target)) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  // <=5 calls/minute per tab.
+  if (!CaptchaRateAllow(&discover_calls_[*target], base::TimeTicks::Now(),
+                        base::Minutes(1), 5)) {
+    std::move(callback).Run(ToolResult::Error("rate-limited"));
+    return;
+  }
+  if (discover_calls_.size() > 64) {
+    for (auto it = discover_calls_.begin(); it != discover_calls_.end();) {
+      if (it->second.empty()) {
+        it = discover_calls_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (discover_calls_.size() > 64) {
+      discover_calls_.erase(discover_calls_.begin());
+    }
+  }
+  discover_in_flight_.insert(*target);
+  DiscoverCaptchaWidgets(
+      contents, max_candidates,
+      base::BindOnce(
+          [](base::WeakPtr<CaptchaRegistry> registry, std::string target_id,
+             ToolCallback callback, base::ListValue frames) {
+            if (!registry) {
+              return;
+            }
+            registry->discover_in_flight_.erase(target_id);
+            base::DictValue value;
+            value.Set("targetId", target_id);
+            value.Set("frames", std::move(frames));
+            std::move(callback).Run(
+                ToolResult::Json(base::Value(std::move(value))));
+          },
+          weak_factory_.GetWeakPtr(), *target, std::move(callback)));
+}
+
 void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
                                uint64_t attempt,
                                CaptchaExecResult result) {

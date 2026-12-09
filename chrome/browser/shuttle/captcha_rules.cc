@@ -14,6 +14,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
+#include "base/strings/stringprintf.h"
 #include "base/values.h"
 #include "crypto/sha2.h"
 
@@ -1116,6 +1117,131 @@ bool ParseCaptchaVerifyOverride(const base::DictValue& verify,
     }
   }
   return true;
+}
+
+std::string CaptchaCssEscapeIdent(std::string_view value) {
+  std::string out;
+  for (size_t i = 0; i < value.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9');
+    const bool safe = alnum || c == '-' || c == '_' || c >= 0x80;
+    const bool leading_digit = i == 0 && c >= '0' && c <= '9';
+    if (safe && !leading_digit) {
+      out += static_cast<char>(c);
+      continue;
+    }
+    // CSS hex escape, terminated by a space so the next char is not read as a
+    // hex digit.
+    out += base::StringPrintf("\\%x ", static_cast<unsigned int>(c));
+  }
+  return out;
+}
+
+std::string CaptchaStableSelector(const CaptchaSelectorParts& parts) {
+  if (!parts.id.empty() && parts.id_unique) {
+    return "#" + CaptchaCssEscapeIdent(parts.id);
+  }
+  const std::string tag = base::ToLowerASCII(parts.tag);
+  std::string cls = parts.unique_class;
+  if (cls.empty() && !parts.classes.empty()) {
+    cls = parts.classes.front();
+  }
+  if (tag.empty()) {
+    return cls.empty() ? std::string()
+                       : "." + CaptchaCssEscapeIdent(cls);
+  }
+  std::string selector = tag;
+  if (!cls.empty()) {
+    selector += "." + CaptchaCssEscapeIdent(cls);
+  }
+  if (!parts.unique_class.empty()) {
+    return selector;  // tag.class matches exactly one element
+  }
+  const int nth = std::max(1, parts.nth_of_type);
+  return selector + ":nth-of-type(" + base::NumberToString(nth) + ")";
+}
+
+namespace {
+
+bool BoxesOverlap(const CaptchaDiscoveryBox& a, const CaptchaDiscoveryBox& b) {
+  const double left = std::max(a.x, b.x);
+  const double top = std::max(a.y, b.y);
+  const double right = std::min(a.x + a.width, b.x + b.width);
+  const double bottom = std::min(a.y + a.height, b.y + b.height);
+  return right > left && bottom > top;
+}
+
+bool IsPointerCursor(const std::string& cursor) {
+  return cursor == "grab" || cursor == "grabbing" || cursor == "pointer";
+}
+
+}  // namespace
+
+std::vector<std::string> CaptchaGuessRoles(
+    const CaptchaDiscoveryBox& container,
+    const std::vector<CaptchaRoleCandidate>& elements) {
+  std::vector<std::string> roles(elements.size(), "other");
+  const double centre_x = container.x + container.width / 2.0;
+  const double centre_y = container.y + container.height / 2.0;
+  // background: the first big image/canvas near the top or around the centre.
+  int background = -1;
+  for (size_t i = 0; i < elements.size(); ++i) {
+    const CaptchaRoleCandidate& element = elements[i];
+    if (element.kind == CaptchaDiscoveryKind::kElement) {
+      continue;
+    }
+    if (element.box.width <= 60.0 && element.box.height <= 60.0) {
+      continue;
+    }
+    const double element_centre_y = element.box.y + element.box.height / 2.0;
+    const bool contains_centre =
+        centre_x >= element.box.x &&
+        centre_x <= element.box.x + element.box.width &&
+        centre_y >= element.box.y &&
+        centre_y <= element.box.y + element.box.height;
+    const bool upper =
+        element_centre_y <= container.y + container.height * 0.6;
+    if (contains_centre || upper) {
+      background = static_cast<int>(i);
+      break;
+    }
+  }
+  if (background >= 0) {
+    roles[background] = "background";
+    // piece: the next image/canvas overlapping the background.
+    for (size_t i = 0; i < elements.size(); ++i) {
+      if (static_cast<int>(i) == background ||
+          elements[i].kind == CaptchaDiscoveryKind::kElement) {
+        continue;
+      }
+      if (BoxesOverlap(elements[i].box, elements[background].box)) {
+        roles[i] = "piece";
+        break;
+      }
+    }
+  }
+  // handle: a pointer element in the lower third, at least 20 px tall.
+  int handle = -1;
+  for (size_t i = 0; i < elements.size(); ++i) {
+    const CaptchaRoleCandidate& element = elements[i];
+    if (!IsPointerCursor(element.cursor) || element.box.height < 20.0) {
+      continue;
+    }
+    if (element.box.y >= container.y + container.height * 2.0 / 3.0) {
+      handle = static_cast<int>(i);
+      break;
+    }
+  }
+  if (handle >= 0) {
+    roles[handle] = "handle";
+    const int parent = elements[handle].parent_index;
+    if (parent >= 0 && static_cast<size_t>(parent) < elements.size() &&
+        elements[parent].box.width > 200.0) {
+      roles[parent] = "track";
+    }
+  }
+  return roles;
 }
 
 std::string CaptchaCheckSpecJson(

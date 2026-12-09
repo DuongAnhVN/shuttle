@@ -290,6 +290,52 @@ bool ParseCaptchaVerifyOverride(const base::DictValue& verify,
                                 CaptchaMarkerRule* failure,
                                 std::string* error);
 
+// --- Widget discovery (discover-captcha-widget) ----------------------------
+//
+// A stable selector for one element, from page-provided parts (data only).
+// Order: a unique `#id`, then `tag.<first unique class>`, then
+// `tag.<first class>:nth-of-type(n)`, then `tag:nth-of-type(n)`. Identifiers
+// are CSS-escaped with CaptchaCssEscapeIdent. An empty tag with no class
+// answers "".
+struct CaptchaSelectorParts {
+  std::string tag;                   // lowercase; empty when unknown
+  std::string id;
+  bool id_unique = false;
+  std::vector<std::string> classes;  // authored order
+  std::string unique_class;  // first class whose `tag.class` is unique
+  int nth_of_type = 1;
+};
+std::string CaptchaStableSelector(const CaptchaSelectorParts& parts);
+
+// CSSOM identifier escaping: [A-Za-z0-9_-] and non-ASCII pass through, a
+// leading digit and every other byte become `\` + lowercase hex + space.
+std::string CaptchaCssEscapeIdent(std::string_view value);
+
+// The role guesser: one role per element, in order. "background" is the first
+// image/canvas bigger than 60 px near the container centre or top; "piece" the
+// next image/canvas overlapping the background; "handle" an element with a
+// grab/grabbing/pointer cursor, >= 20 px tall, in the lower third; "track" the
+// handle's parent when wider than 200 px; everything else "other".
+enum class CaptchaDiscoveryKind { kImage, kCanvas, kElement };
+// A viewport box (CSS px) for the heuristics: field-for-field the collector's
+// CaptchaBox, duplicated here so this header stays content-free and the guesser
+// is unit tested alone.
+struct CaptchaDiscoveryBox {
+  double x = 0;
+  double y = 0;
+  double width = 0;
+  double height = 0;
+};
+struct CaptchaRoleCandidate {
+  CaptchaDiscoveryKind kind = CaptchaDiscoveryKind::kElement;
+  CaptchaDiscoveryBox box;  // viewport CSS px
+  std::string cursor;       // computed cursor when not auto, else ""
+  int parent_index = -1;    // index of the parent in the same list
+};
+std::vector<std::string> CaptchaGuessRoles(
+    const CaptchaDiscoveryBox& container,
+    const std::vector<CaptchaRoleCandidate>& elements);
+
 // Whether any host of `match` hits `host` and (when path_prefixes is non-
 // empty) `path` starts with one of its prefixes. Empty path_prefixes = any
 // path.

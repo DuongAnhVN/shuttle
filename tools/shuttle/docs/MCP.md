@@ -397,6 +397,23 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   immediately before the resume (conditions already true there are inert), then the release and the usual verdict
   wait. The parked press must be continued within 30 s (`gesture-timeout` releases it and unlocks the tab);
   `no-session` without a parked program of that challenge. The resumed stretch gets its own ≤ 15 s active budget.
+- **`discover-captcha-widget {targetId, maxCandidates? 1..8 (default 3)}`**: read-only reconnaissance of a tab that
+  has **no rule yet**, so a rule can be written from the result. Runs in the main frame and every live child frame the
+  primary page reaches (max 16) and answers
+  `{targetId, frames:[{origin, candidates:[{index, selector, box:{x,y,w,h}, score, elements:[{role, selector, tag,
+  kind:"img"|"canvas"|"element", box:{x,y,w,h}, cursor?, draggable?}]}]}]}`. Candidates are elements whose id/class
+  contains `captcha|verify|slide|slider|puzzle|challenge`, or fixed / absolute (z-index ≥ 100) overlays sized
+  150..900 px on both axes that contain a canvas/img or a grab/pointer element; the top `maxCandidates` by
+  media + pointer + plausible-size + near-centre score are described (nested duplicates are skipped). Each selector
+  is verified to match exactly one element in its frame: a unique `#id`, else `tag.<first unique class>`, else
+  `tag.<first class>:nth-of-type(n)`, else `tag:nth-of-type(n)`, else a short ancestor path (≤ 3 levels). Up to 12
+  notable descendants per candidate (canvas/img, grab/pointer elements and a wide pointer parent) get a role guess:
+  `background` (first big image/canvas near the top or the container centre), `piece` (the next image/canvas
+  overlapping it), `handle` (grab/grabbing/pointer cursor, ≥ 20 px tall, in the lower third), `track` (the handle's
+  parent when wider than 200 px), else `other`. The reply carries numbers, selectors and short tokens only — never
+  text, HTML, `src`, other attributes, or URLs beyond the frame origin. No input, no events, no status change; a tab
+  with a live solve/crawl/program or an in-flight discovery answers `busy`, and at most 5 calls/minute per tab are
+  admitted (`rate-limited`). `tab-not-found` / `frame-gone` as usual.
 - **`cancel-captcha-challenge {challengeId}`**: releases the button (a parked crawl or gesture program included),
   answers the running solve `error/cancelled`, unlocks the tab: `{ok:true, state, ruleHash}`.
 - **`diagnose-captcha-recheck {challengeId}`**: metadata-only read of an existing capture through the actual

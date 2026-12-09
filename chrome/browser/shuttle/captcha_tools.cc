@@ -221,6 +221,13 @@ void ContinueCaptchaGestureTool(const ToolContext& context,
       args, context.admin ? "admin" : "scoped", std::move(callback));
 }
 
+void DiscoverCaptchaWidgetTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().DiscoverWidget(args, std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {

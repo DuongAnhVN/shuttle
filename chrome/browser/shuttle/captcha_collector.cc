@@ -116,6 +116,8 @@
 #include "ui/gfx/codec/png_codec.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace shuttle {
 namespace {
@@ -471,6 +473,159 @@ std::string FrameOffsetScript(int depth) {
          "  } catch (e) { return null; }\n"
          "  return { x, y };\n"
          "})()";
+}
+
+// The discovery reconnaissance script (discover-captcha-widget): candidate
+// containers by id/class keyword or overlay heuristics, each with a generated
+// (verified-unique) selector and up to 12 notable descendants. Numbers,
+// selectors and short tokens only: never innerText, innerHTML, src, other
+// attributes or a URL beyond the origin. Roles are left empty and filled in
+// browser-side by CaptchaGuessRoles.
+std::string DiscoverScript(int max_candidates) {
+  return "(() => { /*captcha-discover*/\n  const MAXC = " +
+         base::NumberToString(max_candidates) + R"JS(;
+  const KEY = /captcha|verify|slide|slider|puzzle|challenge/i;
+  const vw = innerWidth, vh = innerHeight;
+  const esc = (v) => {
+    let out = '';
+    for (let i = 0; i < v.length; i++) {
+      const c = v.charCodeAt(i);
+      const alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      const safe = alnum || c === 45 || c === 95 || c >= 128;
+      const lead = i === 0 && c >= 48 && c <= 57;
+      out += safe && !lead ? v[i] : '\\' + c.toString(16) + ' ';
+    }
+    return out;
+  };
+  const unique = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch (e) { return false; } };
+  const local = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const id = el.getAttribute('id') || '';
+    if (id && unique('#' + esc(id))) return '#' + esc(id);
+    const classes = String(el.getAttribute('class') || '').split(/\s+/).filter(Boolean);
+    let nth = 1;
+    if (el.parentElement) {
+      for (const sibling of el.parentElement.children) {
+        if (sibling === el) break;
+        if (sibling.tagName === el.tagName) nth++;
+      }
+    }
+    for (const cls of classes) {
+      const sel = tag + '.' + esc(cls);
+      if (unique(sel)) return sel;
+    }
+    if (classes.length) {
+      const sel = tag + '.' + esc(classes[0]) + ':nth-of-type(' + nth + ')';
+      if (unique(sel)) return sel;
+    }
+    const sel = tag + ':nth-of-type(' + nth + ')';
+    return unique(sel) ? sel : '';
+  };
+  const selectorFor = (el) => {
+    const own = local(el);
+    if (own) return own;
+    let node = el;
+    let path = '';
+    for (let depth = 0; depth < 3 && node && node !== document.documentElement; depth++) {
+      const part = local(node);
+      if (!part) return '';
+      path = path ? part + ' > ' + path : part;
+      if (unique(path)) return path;
+      node = node.parentElement;
+    }
+    return path;
+  };
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height };
+  };
+  const cursorOf = (el) => {
+    const c = getComputedStyle(el).cursor || 'auto';
+    return c === 'auto' ? '' : c;
+  };
+  const pointer = (el) => {
+    const c = getComputedStyle(el).cursor;
+    return c === 'grab' || c === 'grabbing' || c === 'pointer';
+  };
+  const hasPointer = (el) => {
+    let n = 0;
+    for (const d of el.querySelectorAll('*')) {
+      if (++n > 2000) break;
+      if (pointer(d)) return true;
+    }
+    return false;
+  };
+  const found = [];
+  let scanned = 0;
+  for (const el of document.querySelectorAll('*')) {
+    if (++scanned > 4000) break;
+    const id = el.getAttribute('id') || '';
+    const cls = String(el.getAttribute('class') || '');
+    const named = KEY.test(id) || KEY.test(cls);
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const z = parseInt(cs.zIndex, 10) || 0;
+    const overlay = (cs.position === 'fixed' || (cs.position === 'absolute' && z >= 100)) &&
+        r.width >= 150 && r.width <= 900 && r.height >= 150 && r.height <= 900;
+    if (!named && !overlay) continue;
+    const media = el.querySelector('canvas, img') !== null;
+    const ptr = hasPointer(el);
+    if (!media && !ptr) continue;
+    const sizeOk = r.width >= 150 && r.width <= 900 && r.height >= 150 && r.height <= 900;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const near = Math.abs(cx - vw / 2) <= vw * 0.25 && Math.abs(cy - vh / 2) <= vh * 0.25;
+    const score = (media ? 2 : 0) + (ptr ? 2 : 0) + (sizeOk ? 2 : 0) + (near ? 1 : 0);
+    found.push({ el, score, area: r.width * r.height });
+  }
+  found.sort((a, b) => b.score - a.score || b.area - a.area);
+  const picked = [];
+  for (const f of found) {
+    if (picked.length >= MAXC) break;
+    let nested = false;
+    for (const p of picked) {
+      if (p.el.contains(f.el) || f.el.contains(p.el)) { nested = true; break; }
+    }
+    if (!nested) picked.push(f);
+  }
+  const candidates = picked.map((p, index) => {
+    const container = p.el;
+    const nodes = [];
+    let n = 0;
+    for (const d of container.querySelectorAll('*')) {
+      if (++n > 2000) break;
+      const media = d.tagName === 'CANVAS' || d.tagName === 'IMG';
+      if (!media && !pointer(d)) continue;
+      nodes.push(d);
+      if (nodes.length >= 12) break;
+    }
+    for (const d of nodes.slice()) {
+      if (!pointer(d) || !d.parentElement || d.parentElement === container) continue;
+      const parent = d.parentElement;
+      if (nodes.indexOf(parent) >= 0) continue;
+      const r = parent.getBoundingClientRect();
+      if (r.width > 200 && nodes.length < 12) nodes.push(parent);
+    }
+    const elements = nodes.map((d) => {
+      const kind = d.tagName === 'CANVAS' ? 'canvas' : d.tagName === 'IMG' ? 'img' : 'element';
+      const entry = {
+        role: '',
+        selector: selectorFor(d),
+        tag: d.tagName.toLowerCase(),
+        kind,
+        box: box(d),
+      };
+      const parent = d.parentElement ? nodes.indexOf(d.parentElement) : -1;
+      if (parent >= 0) entry.parentIndex = parent;
+      const cursor = cursorOf(d);
+      if (cursor) entry.cursor = cursor;
+      const draggable = d.getAttribute('draggable');
+      if (draggable === 'true' || draggable === 'false') entry.draggable = draggable;
+      return entry;
+    });
+    return { index, selector: selectorFor(container), box: box(container), score: p.score, elements };
+  });
+  return { ok: true, origin: String(location.origin).slice(0, 300), candidates };
+})())JS";
 }
 
 // ---------------------------------------------------------------- parsing
@@ -2147,6 +2302,240 @@ class CaptureElementsSession final : public FrameReadTask {
   base::WeakPtrFactory<CaptureElementsSession> base_weak_factory_{this};
 };
 
+// ---------------------------------------------------------------- discovery
+
+CaptchaBox ParseDiscoveryBox(const base::DictValue* dict) {
+  CaptchaBox box;
+  if (!dict) {
+    return box;
+  }
+  box.x = Rounded2(Or0(dict->FindDouble("x")));
+  box.y = Rounded2(Or0(dict->FindDouble("y")));
+  box.width = Rounded2(Or0(dict->FindDouble("w")));
+  box.height = Rounded2(Or0(dict->FindDouble("h")));
+  return box;
+}
+
+base::DictValue BoxValue(const CaptchaBox& box) {
+  return base::DictValue()
+      .Set("x", box.x)
+      .Set("y", box.y)
+      .Set("w", box.width)
+      .Set("h", box.height);
+}
+
+CaptchaDiscoveryBox ToDiscoveryBox(const CaptchaBox& box) {
+  CaptchaDiscoveryBox out;
+  out.x = box.x;
+  out.y = box.y;
+  out.width = box.width;
+  out.height = box.height;
+  return out;
+}
+
+// One frame's reply: the roles are filled in by the pure guesser, everything
+// else is passed through as numbers/selectors/short tokens only.
+base::DictValue BuildDiscoveryFrame(const base::DictValue& frame) {
+  base::DictValue out;
+  out.Set("origin", frame.FindString("origin") ? *frame.FindString("origin")
+                                               : std::string());
+  base::ListValue candidates;
+  const base::ListValue* list = frame.FindList("candidates");
+  if (list) {
+    for (const base::Value& item : *list) {
+      const base::DictValue* candidate = item.GetIfDict();
+      if (!candidate) {
+        continue;
+      }
+      const CaptchaBox container_box =
+          ParseDiscoveryBox(candidate->FindDict("box"));
+      const CaptchaDiscoveryBox container = ToDiscoveryBox(container_box);
+      const base::ListValue* elements = candidate->FindList("elements");
+      std::vector<CaptchaRoleCandidate> inputs;
+      if (elements) {
+        for (const base::Value& element_value : *elements) {
+          const base::DictValue* element = element_value.GetIfDict();
+          CaptchaRoleCandidate input;
+          if (element) {
+            const std::string* kind = element->FindString("kind");
+            if (kind && *kind == "img") {
+              input.kind = CaptchaDiscoveryKind::kImage;
+            } else if (kind && *kind == "canvas") {
+              input.kind = CaptchaDiscoveryKind::kCanvas;
+            }
+            input.box = ToDiscoveryBox(
+                ParseDiscoveryBox(element->FindDict("box")));
+            if (const std::string* cursor = element->FindString("cursor")) {
+              input.cursor = *cursor;
+            }
+            input.parent_index = element->FindInt("parentIndex").value_or(-1);
+          }
+          inputs.push_back(std::move(input));
+        }
+      }
+      const std::vector<std::string> roles =
+          CaptchaGuessRoles(container, inputs);
+      base::ListValue out_elements;
+      size_t index = 0;
+      if (elements) {
+        for (const base::Value& element_value : *elements) {
+          const base::DictValue* element = element_value.GetIfDict();
+          if (!element) {
+            ++index;
+            continue;
+          }
+          base::DictValue entry;
+          entry.Set("role", index < roles.size() ? roles[index] : "other");
+          if (const std::string* selector = element->FindString("selector")) {
+            entry.Set("selector", *selector);
+          }
+          if (const std::string* tag = element->FindString("tag")) {
+            entry.Set("tag", *tag);
+          }
+          if (const std::string* kind = element->FindString("kind")) {
+            entry.Set("kind", *kind);
+          }
+          entry.Set("box", BoxValue(ParseDiscoveryBox(element->FindDict("box"))));
+          if (const std::string* cursor = element->FindString("cursor")) {
+            entry.Set("cursor", *cursor);
+          }
+          if (const std::string* draggable = element->FindString("draggable")) {
+            entry.Set("draggable", *draggable);
+          }
+          out_elements.Append(std::move(entry));
+          ++index;
+        }
+      }
+      base::DictValue out_candidate;
+      out_candidate.Set("index", candidate->FindInt("index").value_or(0));
+      if (const std::string* selector = candidate->FindString("selector")) {
+        out_candidate.Set("selector", *selector);
+      }
+      out_candidate.Set("box", BoxValue(container_box));
+      out_candidate.Set("score", candidate->FindInt("score").value_or(0));
+      out_candidate.Set("elements", std::move(out_elements));
+      candidates.Append(std::move(out_candidate));
+    }
+  }
+  out.Set("candidates", std::move(candidates));
+  return out;
+}
+
+// One discover-captcha-widget call: the reconnaissance script in every live
+// frame of the primary page, one answer (10 s deadline).
+class DiscoverySession final {
+ public:
+  DiscoverySession(content::WebContents* contents,
+                   int max_candidates,
+                   DiscoverCallback callback)
+      : contents_(contents),
+        max_candidates_(max_candidates),
+        callback_(std::move(callback)) {}
+
+  DiscoverySession(const DiscoverySession&) = delete;
+  DiscoverySession& operator=(const DiscoverySession&) = delete;
+
+  void Start() {
+    deadline_.Start(FROM_HERE, kSessionTimeout, this,
+                    &DiscoverySession::OnTimeout);
+    content::RenderFrameHost* main =
+        contents_ ? contents_->GetPrimaryMainFrame() : nullptr;
+    if (!main || !main->IsRenderFrameLive()) {
+      Finish();
+      return;
+    }
+    std::vector<content::RenderFrameHost*> frames;
+    // The primary page only (bfcached/prerendered frames are not the agent's
+    // document), the same iteration the detector uses.
+    main->ForEachRenderFrameHost([&frames](content::RenderFrameHost* frame) {
+      if (frames.size() < 16 && frame->IsRenderFrameLive() &&
+          frame->IsActive()) {
+        frames.push_back(frame);
+      }
+    });
+    if (frames.empty()) {
+      Finish();
+      return;
+    }
+    pending_ = frames.size();
+    results_.resize(frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) {
+      const GURL url = frames[i]->GetLastCommittedURL();
+      const std::string origin =
+          url.is_valid() ? url::Origin::Create(url).Serialize() : std::string();
+      frames[i]->ExecuteJavaScriptInIsolatedWorld(
+          base::UTF8ToUTF16(DiscoverScript(max_candidates_)),
+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+              base::BindOnce(&DiscoverySession::OnFrame,
+                             weak_factory_.GetWeakPtr(), i, origin),
+              base::Value()),
+          kShuttleCaptchaWorldId);
+    }
+  }
+
+ private:
+  void OnFrame(size_t index, std::string origin, base::Value value) {
+    if (done_) {
+      return;
+    }
+    if (pending_ > 0) {
+      --pending_;
+    }
+    const base::DictValue* dict = value.GetIfDict();
+    if (dict && dict->FindBool("ok").value_or(false) && index < results_.size()) {
+      base::DictValue frame = BuildDiscoveryFrame(*dict);
+      if (const std::string* frame_origin = dict->FindString("origin");
+          frame_origin && !frame_origin->empty()) {
+        frame.Set("origin", *frame_origin);
+      } else {
+        frame.Set("origin", std::move(origin));
+      }
+      const base::ListValue* candidates = frame.FindList("candidates");
+      if (candidates && !candidates->empty()) {
+        results_[index] = std::move(frame);
+      }
+    }
+    if (pending_ == 0) {
+      Finish();
+    }
+  }
+
+  void OnTimeout() { Finish(); }
+
+  void Finish() {
+    if (done_) {
+      return;
+    }
+    done_ = true;
+    deadline_.Stop();
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&DiscoverySession::Deliver,
+                                  weak_factory_.GetWeakPtr()));
+  }
+
+  void Deliver() {
+    std::unique_ptr<DiscoverySession> self(this);
+    base::ListValue frames;
+    for (auto& frame : results_) {
+      if (frame) {
+        frames.Append(std::move(*frame));
+      }
+    }
+    DiscoverCallback callback = std::move(callback_);
+    std::move(callback).Run(std::move(frames));
+  }
+
+  raw_ptr<content::WebContents> contents_;
+  const int max_candidates_;
+  DiscoverCallback callback_;
+  std::vector<std::optional<base::DictValue>> results_;
+  size_t pending_ = 0;
+  bool done_ = false;
+  base::OneShotTimer deadline_;
+
+  base::WeakPtrFactory<DiscoverySession> weak_factory_{this};
+};
+
 void PostCollectFailure(CollectCallback callback, CollectError error) {
   content::GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE,
@@ -2279,6 +2668,24 @@ void CaptureCaptchaElements(content::RenderFrameHost* frame,
   auto* session =
       new CaptureElementsSession(contents, frame, root_selector, selectors,
                                  mode, std::move(callback));
+  session->Start();
+}
+
+void DiscoverCaptchaWidgets(content::WebContents* contents,
+                            int max_candidates,
+                            DiscoverCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!contents) {
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](DiscoverCallback cb) {
+                         std::move(cb).Run(base::ListValue());
+                       },
+                       std::move(callback)));
+    return;
+  }
+  auto* session =
+      new DiscoverySession(contents, max_candidates, std::move(callback));
   session->Start();
 }
 

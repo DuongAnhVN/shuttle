@@ -16,6 +16,7 @@
 
 namespace content {
 class RenderFrameHost;
+class WebContents;
 }  // namespace content
 
 namespace shuttle {
@@ -240,6 +241,19 @@ void CaptureCaptchaElements(content::RenderFrameHost* frame,
                             const std::vector<std::string>& selectors,
                             const std::string& mode,
                             CaptureElementsCallback callback);
+
+// Read-only widget discovery (discover-captcha-widget): runs a reconnaissance
+// script in the tab's main frame and every live child frame it can reach, and
+// answers the JSON array of frames `[{origin, candidates:[{index, selector,
+// box:{x,y,w,h}, score, elements:[{role, selector, tag, kind, box, cursor?,
+// draggable?}]}]}]` - numbers, selectors and short tokens only (never text,
+// HTML, src, attributes or URLs beyond the origin). No input, no events, no
+// status change. `callback` always runs exactly once, posted, with a 10 s
+// overall deadline.
+using DiscoverCallback = base::OnceCallback<void(base::ListValue frames)>;
+void DiscoverCaptchaWidgets(content::WebContents* contents,
+                            int max_candidates,
+                            DiscoverCallback callback);
 
 }  // namespace shuttle
 

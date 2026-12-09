@@ -106,6 +106,13 @@ inline constexpr char kContinueCaptchaGestureArgs[] = R"json({"type":"object","p
   "verify":{"type":"object","description":"Optional verdict markers, same shape as run-captcha-gesture. The baseline is taken immediately before the resume.","additionalProperties":false}},
   "required":["challengeId","steps"],"additionalProperties":false})json";
 
+// discover-captcha-widget: read-only reconnaissance of a tab that has no rule
+// yet (selectors, boxes, roles, scores; never text/HTML/src).
+inline constexpr char kDiscoverCaptchaWidgetArgs[] = R"json({"type":"object","properties":{
+  "targetId":{"type":"string","description":"A leased tab (the targetId of allocate-tab and the page tools). No CAPTCHA rule is needed."},
+  "maxCandidates":{"type":"integer","minimum":1,"maximum":8,"description":"Top-scored candidate containers to describe (default 3)."}},
+  "required":["targetId"],"additionalProperties":false})json";
+
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
                          const base::DictValue& args,
@@ -149,6 +156,9 @@ void RunCaptchaGestureTool(const ToolContext& context,
 void ContinueCaptchaGestureTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);
+void DiscoverCaptchaWidgetTool(const ToolContext& context,
+                               const base::DictValue& args,
+                               ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);

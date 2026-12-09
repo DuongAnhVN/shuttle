@@ -1857,6 +1857,24 @@ constexpr Tool kTools[] = {
      captcha_tools::kContinueCaptchaGestureArgs,
      &captcha_tools::ContinueCaptchaGestureTool,
      /*captcha_privileged=*/true},
+    {"discover-captcha-widget",
+     "Read-only reconnaissance of a tab that has NO CAPTCHA rule yet, so a "
+     "rule can be built {targetId, maxCandidates? 1..8 default 3}. Runs in the "
+     "main frame and every reachable child frame: candidate containers by "
+     "id/class keyword (captcha|verify|slide|slider|puzzle|challenge) or "
+     "fixed/absolute (z>=100) overlays sized 150..900 px containing a "
+     "canvas/img or a grab/pointer element, top-scored by media + pointer + "
+     "size + near-centre. Per candidate: a verified-unique selector (unique "
+     "#id, else tag.class, else tag.class:nth-of-type, else a short ancestor "
+     "path), box, score, and up to 12 notable descendants with a role guess "
+     "(background/piece/handle/track/other), selector, tag, kind, box, cursor "
+     "and draggable. Answers {targetId, frames:[{origin, candidates:[...]}]}; "
+     "numbers, selectors and short tokens only - never text, HTML, src, other "
+     "attributes or URLs beyond the origin. No input, no events, no status "
+     "change; <=5 calls/minute per tab (rate-limited).",
+     captcha_tools::kDiscoverCaptchaWidgetArgs,
+     &captcha_tools::DiscoverCaptchaWidgetTool,
+     /*captcha_privileged=*/true},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "

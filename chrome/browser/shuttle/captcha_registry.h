@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -189,6 +190,9 @@ class CaptchaRegistry {
   void ContinueGesture(const base::DictValue& args,
                        std::string_view caller_class,
                        ToolCallback callback);
+  // discover-captcha-widget: read-only reconnaissance of one tab (no rule
+  // needed). Answers the candidate widgets per frame; no input, no events.
+  void DiscoverWidget(const base::DictValue& args, ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -414,6 +418,11 @@ class CaptchaRegistry {
 
   // Gesture audit ring (ITEM 6): the last 64 programs' metadata, VLOG only.
   std::deque<GestureAudit> gesture_audit_;
+
+  // discover-captcha-widget: <=5 calls/minute per tab and the in-flight set
+  // (a second discovery of the same tab answers busy).
+  std::map<std::string, std::deque<base::TimeTicks>> discover_calls_;
+  std::set<std::string> discover_in_flight_;
 
   // Must stay last.
   base::WeakPtrFactory<CaptchaRegistry> weak_factory_{this};
