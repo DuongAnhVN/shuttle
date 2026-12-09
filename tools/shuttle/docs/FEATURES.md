@@ -241,6 +241,15 @@ await promises - measured in this tree, documented in `captcha_detector.h`).
   ancestor path), a box and up to 12 notable descendants with a role guess (background/piece/handle/track/other).
   Numbers, selectors and short tokens only; no input, no events, ≤5 calls/minute per tab. The selector generator and
   the role guesser are pure, unit-tested functions in `captcha_rules` (reused by the Manager).
+- **Text, token and key answers:** `type-captcha-text` types printable ASCII into an in-root
+  input/textarea/contenteditable with real key events through the widget host (keydown + keypress/textInput + keyup,
+  8..25 ms apart), optionally clicking a submit selector; `fill-captcha-token` is the one allowed DOM write (a token
+  captcha has no gesture; the token is the answer): a root-scoped `value`/`textContent` assignment plus `input` and
+  `change` events, 8..8192 characters, never echoed. Gesture programs gained `key{Enter|Tab|Escape|Backspace|Space}`,
+  `type{text}` and `rotate{cx, cy, radius, fromDeg, toDeg, ms}` (a press at the from-angle, ~16 arc moves, release;
+  every arc point inside the root + 16 px), and the program anchor may be an `iframe` element (the trusted-input path
+  works at viewport coordinates, cross-origin included). All of these share the root-sanity/liveness gates, the tab
+  lock, one gesture browser-wide, the acted-attempt window and ≤ 3 calls/minute.
 - Equal or lower rule revisions with different content are stale. `wait-captcha-events` includes a stable per-process
   `bootId`; `dropped` counts the gap for the requested cursor. Gone/not-found challenge reads are tool errors.
 - Leased tabs are observed at lease creation and forgotten when released. In multi-profile mode the browser-wide

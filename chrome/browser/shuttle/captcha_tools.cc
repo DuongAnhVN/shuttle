@@ -228,6 +228,20 @@ void DiscoverCaptchaWidgetTool(const ToolContext& context,
   CaptchaRegistry::Get().DiscoverWidget(args, std::move(callback));
 }
 
+void TypeCaptchaTextTool(const ToolContext& context,
+                         const base::DictValue& args,
+                         ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().TypeText(args, std::move(callback));
+}
+
+void FillCaptchaTokenTool(const ToolContext& context,
+                          const base::DictValue& args,
+                          ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CaptchaRegistry::Get().FillToken(args, std::move(callback));
+}
+
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback) {

@@ -90,6 +90,7 @@
 #include "base/values.h"
 #include "chrome/browser/shuttle/captcha_collector.h"
 #include "chrome/browser/shuttle/captcha_rules.h"
+#include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/host_zoom_map.h"
 #include "content/public/browser/render_frame_host.h"
@@ -101,6 +102,7 @@
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
+#include "ui/events/keycodes/dom/dom_key.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rect.h"
 
@@ -426,6 +428,127 @@ std::string BuildClickTargetScript(std::string_view selector) {
   }
   return { ok: true, x, y, w: r.width, h: r.height };
 })())JS";
+}
+
+// A root-scoped element action target (type-captcha-text's input and its
+// submit control, fill-captcha-token's submit): the selector is resolved from
+// the rule root, and with `require_editable` the element must be an
+// input/textarea/contenteditable so typing lands in something that accepts it.
+std::string BuildRootTargetScript(std::string_view root_selector,
+                                  std::string_view selector,
+                                  bool require_editable) {
+  return "(() => { /*captcha-root-target*/\n  const ROOT = " +
+         JsonQuote(root_selector) + ";\n  const SEL = " + JsonQuote(selector) +
+         ";\n  const EDITABLE = " + (require_editable ? "true" : "false") +
+         R"JS(;
+  let root = null;
+  try { root = document.querySelector(ROOT); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!root) return { ok: false, error: 'missing-root' };
+  let el = null;
+  try { el = root.querySelector(SEL); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!el) return { ok: false, error: 'bad-target' };
+  if (EDITABLE) {
+    const tag = el.tagName;
+    if (!(tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true)) {
+      return { ok: false, error: 'bad-target' };
+    }
+  }
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 0) || !(r.height > 0)) return { ok: false, error: 'hidden' };
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+    return { ok: false, error: 'offscreen' };
+  }
+  return { ok: true, x, y };
+})())JS";
+}
+
+// fill-captcha-token's write (the one allowed DOM write): a root-scoped value
+// assignment plus input/change so frameworks notice. The token is passed as a
+// JSON string literal (data, never code) and never leaves the page again.
+std::string BuildTokenFillScript(std::string_view root_selector,
+                                 std::string_view selector,
+                                 std::string_view token) {
+  return "(() => { /*captcha-token-fill*/\n  const ROOT = " +
+         JsonQuote(root_selector) + ";\n  const SEL = " + JsonQuote(selector) +
+         ";\n  const TOKEN = " + JsonQuote(token) + R"JS(;
+  let root = null;
+  try { root = document.querySelector(ROOT); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!root) return { ok: false, error: 'missing-root' };
+  let el = null;
+  try { el = root.querySelector(SEL); } catch (e) { return { ok: false, error: 'bad-selector' }; }
+  if (!el) return { ok: false, error: 'bad-target' };
+  try {
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      el.value = TOKEN;
+    } else {
+      el.textContent = TOKEN;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  } catch (e) {
+    return { ok: false, error: 'bad-target' };
+  }
+  return { ok: true };
+})())JS";
+}
+
+// The VKEY a printable ASCII character carries (letters, digits and space;
+// punctuation keeps 0 - the DOM key/text still carry the character).
+int VkeyForChar(char c) {
+  if (c >= 'a' && c <= 'z') {
+    return 0x41 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'Z') {
+    return 0x41 + (c - 'A');
+  }
+  if (c >= '0' && c <= '9') {
+    return 0x30 + (c - '0');
+  }
+  if (c == ' ') {
+    return 0x20;
+  }
+  return 0;
+}
+
+// The whitelisted program keys: virtual key code, character (0 = none) and DOM
+// key value.
+bool NamedKeyFor(std::string_view key,
+                 int* windows_key_code,
+                 char16_t* text,
+                 int* dom_key) {
+  if (key == "Enter") {
+    *windows_key_code = 0x0D;
+    *text = 0;
+    *dom_key = static_cast<int>(ui::DomKey::ENTER);
+    return true;
+  }
+  if (key == "Tab") {
+    *windows_key_code = 0x09;
+    *text = 0;
+    *dom_key = static_cast<int>(ui::DomKey::TAB);
+    return true;
+  }
+  if (key == "Escape") {
+    *windows_key_code = 0x1B;
+    *text = 0;
+    *dom_key = static_cast<int>(ui::DomKey::ESCAPE);
+    return true;
+  }
+  if (key == "Backspace") {
+    *windows_key_code = 0x08;
+    *text = 0;
+    *dom_key = static_cast<int>(ui::DomKey::BACKSPACE);
+    return true;
+  }
+  if (key == "Space") {
+    *windows_key_code = 0x20;
+    *text = u' ';
+    *dom_key = static_cast<int>(ui::DomKey::FromCharacter(u' '));
+    return true;
+  }
+  return false;
 }
 
 // The program's anchor and root rects (run/continue-captcha-gesture, ITEM 6):
@@ -1303,6 +1426,8 @@ void CaptchaExecutor::OnProgramFrame(base::Value value) {
         : step.kind == CaptchaProgramStepKind::kWait     ? GestureAction::Kind::kWait
         : step.kind == CaptchaProgramStepKind::kRead     ? GestureAction::Kind::kRead
         : step.kind == CaptchaProgramStepKind::kPark     ? GestureAction::Kind::kPark
+        : step.kind == CaptchaProgramStepKind::kKey      ? GestureAction::Kind::kKey
+        : step.kind == CaptchaProgramStepKind::kType     ? GestureAction::Kind::kType
                                                          : GestureAction::Kind::kDown;
     const bool has_point = step.kind == CaptchaProgramStepKind::kPress ||
                            step.kind == CaptchaProgramStepKind::kMove ||
@@ -1332,6 +1457,54 @@ void CaptchaExecutor::OnProgramFrame(base::Value value) {
         program_box_max_x_ = std::max(program_box_max_x_, point_x);
         program_box_max_y_ = std::max(program_box_max_y_, point_y);
       }
+    }
+    if (step.kind == CaptchaProgramStepKind::kRotate) {
+      // A rotate is a press, an arc of ~16 moves and a release, expanded at
+      // plan time; every arc point must stay inside the root + 16 px.
+      const std::vector<CaptchaArcPoint> arc = CaptchaArcPoints(
+          step.cx, step.cy, step.radius, step.from_deg, step.to_deg, 16);
+      if (arc.size() < 2) {
+        Finish("error", "bad-program", "the rotate arc is empty");
+        return;
+      }
+      std::vector<std::pair<double, double>> points;
+      points.reserve(arc.size());
+      for (const CaptchaArcPoint& point : arc) {
+        const double px = anchor_x + point.x;
+        const double py = anchor_y + point.y;
+        if (!CaptchaProgramPointInsideRoot(px, py, root_x, root_y, root_w,
+                                           root_h)) {
+          Finish("error", "outside-root",
+                 base::StrCat({"step ", base::NumberToString(i),
+                               " arc leaves the challenge root"}));
+          return;
+        }
+        points.emplace_back(px, py);
+        if (!have_point) {
+          have_point = true;
+          program_box_min_x_ = px;
+          program_box_min_y_ = py;
+          program_box_max_x_ = px;
+          program_box_max_y_ = py;
+        } else {
+          program_box_min_x_ = std::min(program_box_min_x_, px);
+          program_box_min_y_ = std::min(program_box_min_y_, py);
+          program_box_max_x_ = std::max(program_box_max_x_, px);
+          program_box_max_y_ = std::max(program_box_max_y_, py);
+        }
+      }
+      const int per_move_ms =
+          std::max(1, step.ms / static_cast<int>(points.size() - 1));
+      actions_.push_back({GestureAction::Kind::kDown, points.front().first,
+                          points.front().second, base::TimeDelta(), i});
+      for (size_t k = 1; k < points.size(); ++k) {
+        actions_.push_back({GestureAction::Kind::kMove, points[k].first,
+                            points[k].second, base::Milliseconds(per_move_ms),
+                            i});
+      }
+      actions_.push_back({GestureAction::Kind::kUp, points.back().first,
+                          points.back().second, base::TimeDelta(), i});
+      continue;
     }
     if (step.kind == CaptchaProgramStepKind::kClick) {
       for (int click = 0; click < step.click_count; ++click) {
@@ -1459,6 +1632,328 @@ void CaptchaExecutor::ScheduleNextAction() {
                this, &CaptchaExecutor::Tick);
 }
 
+void CaptchaExecutor::RunTyping(
+    std::string_view root_selector,
+    std::string_view selector,
+    const std::string& text,
+    std::string_view submit_selector,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (started_) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = "this executor has already run";
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+    return;
+  }
+  started_ = true;
+  mode_ = Mode::kType;
+  callback_ = std::move(callback);
+  type_root_ = std::string(root_selector);
+  type_selector_ = std::string(selector);
+  type_submit_selector_ = std::string(submit_selector);
+  type_text_ = text;
+  typed_count_ = 0;
+  submitted_ = false;
+  type_phase_ = TypePhase::kNone;
+  t0_ = base::TimeTicks::Now();
+  const base::TimeTicks cap = t0_ + kMaxRunTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - t0_, this,
+                  &CaptchaExecutor::OnWatchdog);
+  if (cancel_before_run_) {
+    Finish("error", "cancelled",
+           base::StrCat({"cancelled before RunTyping(): ", pre_cancel_reason_}));
+    return;
+  }
+  if (!frame_ || !web_contents() || !frame_->IsRenderFrameLive()) {
+    Finish("error", "execute-failed", "no live frame for this executor");
+    return;
+  }
+  if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
+    Finish("stale", "deadline-exceeded",
+           "the deadline had passed before RunTyping()");
+    return;
+  }
+  if (type_selector_.empty()) {
+    // No selector: type into the frame's focused element, which requires the
+    // frame itself to be focused.
+    content::WebContents* contents = web_contents();
+    if (!contents || contents->GetFocusedFrame() != frame_.get()) {
+      Finish("error", "not-focused", "the challenge frame is not focused");
+      return;
+    }
+    BeginTyping();
+    return;
+  }
+  StartTypingTarget();
+}
+
+void CaptchaExecutor::StartTypingTarget() {
+  if (!frame_) {
+    Finish("error", "execute-failed", "the frame died before typing");
+    return;
+  }
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(
+          BuildRootTargetScript(type_root_, type_selector_, /*require_editable=*/true)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnTypingTarget,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnTypingTarget(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const std::optional<double> x = dict ? dict->FindDouble("x") : std::nullopt;
+  const std::optional<double> y = dict ? dict->FindDouble("y") : std::nullopt;
+  if (!ok || !x || !y || !std::isfinite(*x) || !std::isfinite(*y)) {
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", why && !why->empty() ? *why : std::string("bad-target"),
+           "the typing target could not be resolved in the root");
+    return;
+  }
+  // A trusted click focuses the input before the keys arrive.
+  actions_.clear();
+  action_index_ = 0;
+  actions_.push_back(
+      {GestureAction::Kind::kMove, *x, *y, base::TimeDelta()});
+  actions_.push_back({GestureAction::Kind::kDown, *x, *y, base::TimeDelta()});
+  actions_.push_back({GestureAction::Kind::kUp, *x, *y, kClickHoldMs});
+  type_phase_ = TypePhase::kFocusClick;
+  timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
+}
+
+void CaptchaExecutor::BeginTyping() {
+  if (finished_) {
+    return;
+  }
+  StartTypingText(type_text_,
+                  base::BindOnce(&CaptchaExecutor::AfterTyping,
+                                 weak_factory_.GetWeakPtr()));
+}
+
+void CaptchaExecutor::AfterTyping() {
+  if (finished_) {
+    return;
+  }
+  typed_count_ = static_cast<int>(type_text_.size());
+  if (!type_submit_selector_.empty()) {
+    StartSubmitClick(type_submit_selector_, TypePhase::kSubmitClick);
+    return;
+  }
+  FinishTyped();
+}
+
+void CaptchaExecutor::StartTypingText(const std::string& text,
+                                      base::OnceClosure done) {
+  typing_text_ = text;
+  typing_index_ = 0;
+  typing_done_ = std::move(done);
+  TypeNextChar();
+}
+
+void CaptchaExecutor::TypeNextChar() {
+  if (finished_) {
+    return;
+  }
+  if (typing_index_ >= typing_text_.size()) {
+    base::OnceClosure done = std::move(typing_done_);
+    typing_done_ = base::OnceClosure();
+    if (done) {
+      std::move(done).Run();
+    }
+    return;
+  }
+  const char c = typing_text_[typing_index_++];
+  if (!SendKeyPress(VkeyForChar(c), static_cast<char16_t>(c),
+                    static_cast<int>(ui::DomKey::FromCharacter(
+                        static_cast<uint32_t>(static_cast<unsigned char>(c)))))) {
+    typing_done_ = base::OnceClosure();
+    Finish("error", "execute-failed",
+           "the frame widget died while typing");
+    return;
+  }
+  typing_timer_.Start(FROM_HERE,
+                      base::Milliseconds(base::RandIntInclusive(8, 25)), this,
+                      &CaptchaExecutor::TypeNextChar);
+}
+
+void CaptchaExecutor::StartSubmitClick(const std::string& selector,
+                                       TypePhase phase) {
+  type_phase_ = phase;
+  if (!frame_) {
+    Finish("error", "execute-failed", "the frame died before the submit click");
+    return;
+  }
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(
+          BuildRootTargetScript(type_root_, selector, /*require_editable=*/false)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnSubmitTarget,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnSubmitTarget(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  const std::optional<double> x = dict ? dict->FindDouble("x") : std::nullopt;
+  const std::optional<double> y = dict ? dict->FindDouble("y") : std::nullopt;
+  if (!ok || !x || !y || !std::isfinite(*x) || !std::isfinite(*y)) {
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", why && !why->empty() ? *why : std::string("bad-target"),
+           "the submit target could not be resolved in the root");
+    return;
+  }
+  actions_.clear();
+  action_index_ = 0;
+  actions_.push_back(
+      {GestureAction::Kind::kMove, *x, *y, base::TimeDelta()});
+  actions_.push_back({GestureAction::Kind::kDown, *x, *y, base::TimeDelta()});
+  actions_.push_back({GestureAction::Kind::kUp, *x, *y, kClickHoldMs});
+  timer_.Start(FROM_HERE, base::TimeDelta(), this, &CaptchaExecutor::Tick);
+}
+
+void CaptchaExecutor::FinishTyped() {
+  Finish("typed", std::string(),
+         base::StrCat({"chars=", base::NumberToString(typed_count_),
+                       submitted_ ? " submitted=1" : ""}));
+}
+
+void CaptchaExecutor::RunTokenFill(
+    std::string_view root_selector,
+    std::string_view selector,
+    const std::string& token,
+    std::string_view submit_selector,
+    base::TimeTicks deadline,
+    base::OnceCallback<void(CaptchaExecResult)> callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (started_) {
+    CaptchaExecResult result;
+    result.outcome = "error";
+    result.reason = "execute-failed";
+    result.detail = "this executor has already run";
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), std::move(result)));
+    return;
+  }
+  started_ = true;
+  mode_ = Mode::kFill;
+  callback_ = std::move(callback);
+  type_root_ = std::string(root_selector);
+  type_selector_ = std::string(selector);
+  type_submit_selector_ = std::string(submit_selector);
+  fill_token_ = token;
+  submitted_ = false;
+  type_phase_ = TypePhase::kNone;
+  t0_ = base::TimeTicks::Now();
+  const base::TimeTicks cap = t0_ + kMaxRunTime;
+  hard_stop_ = (!deadline.is_null() && deadline < cap) ? deadline : cap;
+  watchdog_.Start(FROM_HERE, hard_stop_ - t0_, this,
+                  &CaptchaExecutor::OnWatchdog);
+  if (cancel_before_run_) {
+    Finish("error", "cancelled",
+           base::StrCat({"cancelled before RunTokenFill(): ",
+                         pre_cancel_reason_}));
+    return;
+  }
+  if (!frame_ || !web_contents() || !frame_->IsRenderFrameLive()) {
+    Finish("error", "execute-failed", "no live frame for this executor");
+    return;
+  }
+  if (!deadline.is_null() && base::TimeTicks::Now() >= deadline) {
+    Finish("stale", "deadline-exceeded",
+           "the deadline had passed before RunTokenFill()");
+    return;
+  }
+  frame_->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(
+          BuildTokenFillScript(type_root_, type_selector_, fill_token_)),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(&CaptchaExecutor::OnTokenFillResult,
+                         weak_factory_.GetWeakPtr()),
+          base::Value()),
+      kShuttleCaptchaWorldId);
+}
+
+void CaptchaExecutor::OnTokenFillResult(base::Value value) {
+  if (!started_ || finished_) {
+    return;
+  }
+  const base::DictValue* dict = value.GetIfDict();
+  const bool ok = dict && dict->FindBool("ok").value_or(false);
+  if (!ok) {
+    const std::string* why = dict ? dict->FindString("error") : nullptr;
+    Finish("error", why && !why->empty() ? *why : std::string("bad-target"),
+           "the token target could not be written");
+    return;
+  }
+  if (!type_submit_selector_.empty()) {
+    StartSubmitClick(type_submit_selector_, TypePhase::kFillSubmit);
+    return;
+  }
+  Finish("filled", std::string(), "token written");
+}
+
+bool CaptchaExecutor::SendKeyPress(int windows_key_code,
+                                   char16_t text,
+                                   int dom_key) {
+  if (!frame_) {
+    return false;
+  }
+  content::RenderWidgetHost* widget = frame_->GetRenderWidgetHost();
+  if (!widget) {
+    return false;
+  }
+  auto send = [&](blink::WebInputEvent::Type type, bool with_text) {
+    input::NativeWebKeyboardEvent event(type, blink::WebInputEvent::kNoModifiers,
+                                        base::TimeTicks::Now());
+    event.windows_key_code = windows_key_code;
+    event.native_key_code = windows_key_code;
+    event.dom_key = dom_key;
+    event.is_system_key = false;
+    if (with_text && text) {
+      // kKeyDown with a character: blink dispatches keydown, then keypress and
+      // textInput from this same event (KeyboardEventManager falls through to
+      // the kChar case), so no separate char event is sent (it would insert
+      // the character twice).
+      event.text[0] = text;
+      event.text[1] = 0;
+      event.unmodified_text[0] = text;
+      event.unmodified_text[1] = 0;
+    }
+    widget->ForwardKeyboardEvent(event);
+  };
+  send(blink::WebInputEvent::Type::kKeyDown, /*with_text=*/true);
+  send(blink::WebInputEvent::Type::kKeyUp, /*with_text=*/false);
+  return true;
+}
+
+void CaptchaExecutor::AfterProgramType() {
+  if (finished_) {
+    return;
+  }
+  ++action_index_;
+  if (action_index_ >= actions_.size()) {
+    FinishProgramEnd();
+    return;
+  }
+  ScheduleNextAction();
+}
+
 void CaptchaExecutor::StartGesture() {
   if (finished_) {
     return;
@@ -1575,6 +2070,26 @@ void CaptchaExecutor::Tick() {
       ProgramPark(action.step);
       return;
     }
+    case GestureAction::Kind::kKey: {
+      const CaptchaProgramStep& step = program_.steps[action.step];
+      int windows_key_code = 0;
+      char16_t text = 0;
+      int dom_key = 0;
+      if (!NamedKeyFor(step.key, &windows_key_code, &text, &dom_key) ||
+          !SendKeyPress(windows_key_code, text, dom_key)) {
+        Finish("error", "execute-failed",
+               "the key step could not be delivered");
+        return;
+      }
+      break;
+    }
+    case GestureAction::Kind::kType: {
+      const CaptchaProgramStep& step = program_.steps[action.step];
+      StartTypingText(step.text,
+                      base::BindOnce(&CaptchaExecutor::AfterProgramType,
+                                     weak_factory_.GetWeakPtr()));
+      return;
+    }
   }
   ++action_index_;
   if (action_index_ >= actions_.size()) {
@@ -1588,6 +2103,27 @@ void CaptchaExecutor::Tick() {
       Finish("clicked", std::string(),
              base::StrCat({"events=", base::NumberToString(events_sent_)}));
       return;
+    }
+    if (mode_ == Mode::kType) {
+      if (type_phase_ == TypePhase::kFocusClick) {
+        type_phase_ = TypePhase::kNone;
+        BeginTyping();
+        return;
+      }
+      if (type_phase_ == TypePhase::kSubmitClick) {
+        submitted_ = true;
+        type_phase_ = TypePhase::kNone;
+        FinishTyped();
+        return;
+      }
+    }
+    if (mode_ == Mode::kFill) {
+      if (type_phase_ == TypePhase::kFillSubmit) {
+        submitted_ = true;
+        type_phase_ = TypePhase::kNone;
+        Finish("filled", std::string(), "token written");
+        return;
+      }
     }
     if (mode_ == Mode::kProgram) {
       FinishProgramEnd();
@@ -1917,6 +2453,7 @@ void CaptchaExecutor::Finish(const std::string& outcome,
   finished_ = true;
   timer_.Stop();
   watchdog_.Stop();
+  typing_timer_.Stop();
   verify_deadline_.Stop();
   // The guarantee, whatever path leaves this run: no button of ours stays
   // down (contract §2: the button is ALWAYS released).
@@ -1944,6 +2481,13 @@ void CaptchaExecutor::Finish(const std::string& outcome,
     result.program_box_min_y = program_box_min_y_;
     result.program_box_max_x = program_box_max_x_;
     result.program_box_max_y = program_box_max_y_;
+  }
+  if (mode_ == Mode::kType) {
+    result.typed_chars = typed_count_;
+    result.submitted = submitted_;
+  }
+  if (mode_ == Mode::kFill) {
+    result.submitted = submitted_;
   }
 
   // Posted, never inline: an observer notification / dropped-mojo-callback

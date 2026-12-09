@@ -935,23 +935,36 @@ bool ParseCaptchaProgramSteps(const base::ListValue& steps,
       step.kind = CaptchaProgramStepKind::kRead;
     } else if (*type == "park") {
       step.kind = CaptchaProgramStepKind::kPark;
+    } else if (*type == "key") {
+      step.kind = CaptchaProgramStepKind::kKey;
+    } else if (*type == "type") {
+      step.kind = CaptchaProgramStepKind::kType;
+    } else if (*type == "rotate") {
+      step.kind = CaptchaProgramStepKind::kRotate;
     } else {
       return fail(prefix + "unknown type");
     }
+    const bool is_rotate = step.kind == CaptchaProgramStepKind::kRotate;
     // Unknown keys are refused: the wire is strict like every other tool.
     for (const auto [key, value] : *dict) {
       const bool known =
           key == "type" || key == "x" || key == "y" || key == "ms" ||
-          key == "clickCount" || key == "selectors";
+          key == "clickCount" || key == "selectors" || key == "key" ||
+          key == "text" || key == "cx" || key == "cy" || key == "radius" ||
+          key == "fromDeg" || key == "toDeg";
       if (!known) {
         return fail(prefix + base::StrCat({"unknown key ", key}));
       }
       const bool allowed =
           (key == "x" || key == "y") ? needs_point
           : key == "clickCount"     ? step.kind == CaptchaProgramStepKind::kClick
-          : key == "ms"             ? step.kind == CaptchaProgramStepKind::kWait
+          : key == "ms"             ? (step.kind == CaptchaProgramStepKind::kWait ||
+                                       is_rotate)
           : key == "selectors"      ? step.kind == CaptchaProgramStepKind::kRead
-                                    : true;
+          : key == "key"            ? step.kind == CaptchaProgramStepKind::kKey
+          : key == "text"           ? step.kind == CaptchaProgramStepKind::kType
+          : is_rotate               ? true  // cx/cy/radius/fromDeg/toDeg
+                                    : false;
       if (!allowed) {
         return fail(prefix + base::StrCat({key, " is not valid for this type"}));
       }
@@ -992,6 +1005,40 @@ bool ParseCaptchaProgramSteps(const base::ListValue& steps,
         step.selectors.push_back(*selector);
       }
     }
+    if (step.kind == CaptchaProgramStepKind::kKey) {
+      const std::string* key = dict->FindString("key");
+      if (!key || !IsValidCaptchaProgramKey(*key)) {
+        return fail(prefix +
+                    "key must be Enter, Tab, Escape, Backspace or Space");
+      }
+      step.key = *key;
+    }
+    if (step.kind == CaptchaProgramStepKind::kType) {
+      const std::string* text = dict->FindString("text");
+      if (!text || !IsValidCaptchaTypedText(*text)) {
+        return fail(prefix + "text is 1..512 printable characters");
+      }
+      step.text = *text;
+    }
+    if (is_rotate) {
+      if (!FindNumber(*dict, "cx", &step.cx) ||
+          !FindNumber(*dict, "cy", &step.cy) ||
+          !FindNumber(*dict, "radius", &step.radius) ||
+          !FindNumber(*dict, "fromDeg", &step.from_deg) ||
+          !FindNumber(*dict, "toDeg", &step.to_deg)) {
+        return fail(prefix + "rotate needs cx, cy, radius, fromDeg and toDeg");
+      }
+      const std::optional<int> ms = dict->FindInt("ms");
+      if (!ms || *ms < 1 || *ms > 15000) {
+        return fail(prefix + "rotate ms is required, 1..15000");
+      }
+      step.ms = *ms;
+      if (!std::isfinite(step.cx) || !std::isfinite(step.cy) ||
+          !std::isfinite(step.radius) || step.radius <= 0.0 ||
+          !std::isfinite(step.from_deg) || !std::isfinite(step.to_deg)) {
+        return fail(prefix + "rotate geometry must be finite with radius > 0");
+      }
+    }
     parsed.push_back(std::move(step));
   }
   *out = std::move(parsed);
@@ -1017,13 +1064,16 @@ bool CaptchaProgramWellFormed(const std::vector<CaptchaProgramStep>& steps,
     const std::string where =
         base::StrCat({"step ", base::NumberToString(i), ": "});
     if (step.kind == CaptchaProgramStepKind::kPress ||
-        step.kind == CaptchaProgramStepKind::kClick) {
+        step.kind == CaptchaProgramStepKind::kClick ||
+        step.kind == CaptchaProgramStepKind::kRotate) {
       if (is_continue) {
-        return fail(where + "a continued program moves and releases only");
+        return fail(where + "a continued program moves, types and releases");
       }
       if (pressed) {
         return fail(where + "already pressed");
       }
+      // A click and a rotate are self-contained press+release pairs; a press
+      // stays down until its release.
       pressed = step.kind == CaptchaProgramStepKind::kPress;
     } else if (step.kind == CaptchaProgramStepKind::kRelease) {
       if (!pressed) {
@@ -1055,7 +1105,9 @@ bool CaptchaProgramWaitsFit(const std::vector<CaptchaProgramStep>& steps,
                             base::TimeDelta* total) {
   base::TimeDelta sum;
   for (const CaptchaProgramStep& step : steps) {
-    if (step.kind == CaptchaProgramStepKind::kWait) {
+    if (step.kind == CaptchaProgramStepKind::kWait ||
+        step.kind == CaptchaProgramStepKind::kRotate) {
+      // A rotate's ms is the arc's duration, part of the same active budget.
       sum += base::Milliseconds(step.ms);
     }
   }
@@ -1368,6 +1420,56 @@ bool CrawlStopAfterSample(double stop_proportion,
     *crossing_px = px;  // the crossing sample is kept; the stop follows later
   }
   return *crossing_px >= 0.0 && px >= *crossing_px + kCaptchaCrawlOvershootPx;
+}
+
+bool IsValidCaptchaTypedText(std::string_view text) {
+  if (text.empty() || text.size() > kMaxCaptchaTextInputLen) {
+    return false;
+  }
+  for (char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte > 0x7E) {
+      return false;  // controls, NUL and non-ASCII are refused
+    }
+  }
+  return true;
+}
+
+bool IsValidCaptchaToken(std::string_view token) {
+  if (token.size() < kMinCaptchaTokenLen ||
+      token.size() > kMaxCaptchaTokenLen) {
+    return false;
+  }
+  return token.find('\0') == std::string_view::npos;
+}
+
+bool IsValidCaptchaProgramKey(std::string_view key) {
+  return key == "Enter" || key == "Tab" || key == "Escape" ||
+         key == "Backspace" || key == "Space";
+}
+
+std::vector<CaptchaArcPoint> CaptchaArcPoints(double cx,
+                                              double cy,
+                                              double radius,
+                                              double from_deg,
+                                              double to_deg,
+                                              int steps) {
+  std::vector<CaptchaArcPoint> points;
+  if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(radius) ||
+      radius <= 0.0 || !std::isfinite(from_deg) || !std::isfinite(to_deg)) {
+    return points;
+  }
+  const int count = std::clamp(steps, 1, 64);
+  constexpr double kPi = 3.14159265358979323846;
+  points.reserve(static_cast<size_t>(count) + 1);
+  for (int i = 0; i <= count; ++i) {
+    const double t = static_cast<double>(i) / count;
+    const double degrees = from_deg + (to_deg - from_deg) * t;
+    const double radians = degrees * kPi / 180.0;
+    points.push_back({cx + radius * std::cos(radians),
+                      cy + radius * std::sin(radians)});
+  }
+  return points;
 }
 
 }  // namespace shuttle

@@ -223,7 +223,10 @@ enum class CaptchaProgramStepKind {
   kWait,
   kClick,
   kRead,
-  kPark
+  kPark,
+  kKey,
+  kType,
+  kRotate
 };
 
 struct CaptchaProgramStep {
@@ -239,6 +242,15 @@ struct CaptchaProgramStep {
   int ms = 0;
   int click_count = 1;
   std::vector<std::string> selectors;
+  // kKey: the whitelisted key name. kType: the printable text. kRotate: the
+  // anchor-relative rotation centre (cx, cy), radius, angles and duration.
+  std::string key;
+  std::string text;
+  double cx = 0;
+  double cy = 0;
+  double radius = 0;
+  double from_deg = 0;
+  double to_deg = 0;
 };
 
 // Bounds (ITEM 6): at most 300 steps counting reads, a point margin of 16 px
@@ -335,6 +347,40 @@ struct CaptchaRoleCandidate {
 std::vector<std::string> CaptchaGuessRoles(
     const CaptchaDiscoveryBox& container,
     const std::vector<CaptchaRoleCandidate>& elements);
+
+// --- Text, keys, tokens and arcs (typing/fill/rotate answers) --------------
+//
+// type-captcha-text: 1..512 printable ASCII characters (0x20..0x7E); every
+// other byte (control characters, NUL, non-ASCII) is refused as bad text.
+inline constexpr size_t kMaxCaptchaTextInputLen = 512;
+bool IsValidCaptchaTypedText(std::string_view text);
+
+// fill-captcha-token: 8..8192 characters, no NUL (solver tokens are opaque
+// ASCII/base64-ish payloads; only the length and NUL are bounded because the
+// token is the answer).
+inline constexpr size_t kMinCaptchaTokenLen = 8;
+inline constexpr size_t kMaxCaptchaTokenLen = 8192;
+bool IsValidCaptchaToken(std::string_view token);
+
+// The program `key` step whitelist: Enter, Tab, Escape, Backspace, Space. No
+// modifiers exist on the wire.
+bool IsValidCaptchaProgramKey(std::string_view key);
+
+// One point of a rotate step's arc, relative to the anchor (like every other
+// step coordinate). The rotation centre (cx, cy) is anchor-relative too.
+struct CaptchaArcPoint {
+  double x = 0;
+  double y = 0;
+};
+// `steps + 1` points from from_deg to to_deg (degrees, clockwise on screen:
+// the y axis points down), at cx + radius*cos(a), cy + radius*sin(a). Empty on
+// non-finite input or radius <= 0; steps are clamped to 1..64.
+std::vector<CaptchaArcPoint> CaptchaArcPoints(double cx,
+                                              double cy,
+                                              double radius,
+                                              double from_deg,
+                                              double to_deg,
+                                              int steps);
 
 // Whether any host of `match` hits `host` and (when path_prefixes is non-
 // empty) `path` starts with one of its prefixes. Empty path_prefixes = any

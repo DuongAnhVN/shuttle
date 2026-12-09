@@ -967,7 +967,175 @@ TEST(CaptchaRulesDiscoveryTest, RoleGuessGuards) {
   EXPECT_TRUE(CaptchaGuessRoles(container, {}).empty());
 }
 
-// --- CaptchaRateAllow (ITEM 4/5 caps) -------------------------------------------------
+TEST(CaptchaRulesProgramTest, KeyTypeAndRotateSteps) {
+  std::vector<CaptchaProgramStep> steps;
+  std::string error;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"key","key":"Enter"},
+        {"type":"type","text":"abc 123"},
+        {"type":"rotate","cx":10,"cy":-5,"radius":40,"fromDeg":0,"toDeg":90,"ms":800}
+      ])"),
+      &steps, &error))
+      << error;
+  ASSERT_EQ(steps.size(), 3u);
+  EXPECT_EQ(steps[0].kind, CaptchaProgramStepKind::kKey);
+  EXPECT_EQ(steps[0].key, "Enter");
+  EXPECT_EQ(steps[1].kind, CaptchaProgramStepKind::kType);
+  EXPECT_EQ(steps[1].text, "abc 123");
+  EXPECT_EQ(steps[2].kind, CaptchaProgramStepKind::kRotate);
+  EXPECT_DOUBLE_EQ(steps[2].radius, 40.0);
+  EXPECT_EQ(steps[2].ms, 800);
+  // key/type never touch the button; a rotate is a self-contained press+release
+  // pair, so this program is well formed.
+  EXPECT_TRUE(CaptchaProgramWellFormed(steps, /*is_continue=*/false, &error))
+      << error;
+  // A rotate inside a held press is refused (it would press twice).
+  std::vector<CaptchaProgramStep> held;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"press","x":0,"y":0},
+        {"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":45,"ms":100},
+        {"type":"release","x":0,"y":0}
+      ])"),
+      &held, &error))
+      << error;
+  EXPECT_FALSE(CaptchaProgramWellFormed(held, /*is_continue=*/false, &error));
+  // A continued (parked) run may type and press keys, but not rotate.
+  std::vector<CaptchaProgramStep> continued;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"type","text":"abc"},
+        {"type":"key","key":"Enter"},
+        {"type":"release","x":5,"y":0}
+      ])"),
+      &continued, &error))
+      << error;
+  EXPECT_TRUE(CaptchaProgramWellFormed(continued, /*is_continue=*/true, &error))
+      << error;
+  std::vector<CaptchaProgramStep> continue_rotate;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":45,"ms":100},
+        {"type":"release","x":0,"y":0}
+      ])"),
+      &continue_rotate, &error))
+      << error;
+  EXPECT_FALSE(
+      CaptchaProgramWellFormed(continue_rotate, /*is_continue=*/true, &error));
+  // Refusals: key whitelist, type bounds, rotate fields and per-type keys.
+  auto rejected = [&](const char* json) {
+    return !ParseCaptchaProgramSteps(ProgramSteps(json), &steps, &error);
+  };
+  EXPECT_TRUE(rejected(R"([{"type":"key","key":"F1"}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"key"}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"type","text":""}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"type","text":"a\nb"}])"));
+  EXPECT_TRUE(rejected(R"([{"type":"type","text":"x","x":1,"y":1}])"));
+  EXPECT_TRUE(rejected(
+      R"([{"type":"rotate","cx":0,"cy":0,"radius":0,"fromDeg":0,"toDeg":90,"ms":10}])"));
+  EXPECT_TRUE(rejected(
+      R"([{"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":90}])"));
+  EXPECT_TRUE(rejected(
+      R"([{"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":90,"ms":0}])"));
+  EXPECT_TRUE(rejected(
+      R"([{"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":90,"ms":10,"x":5}])"));
+  // Rotate ms counts against the 15 s active budget.
+  std::vector<CaptchaProgramStep> waits;
+  ASSERT_TRUE(ParseCaptchaProgramSteps(
+      ProgramSteps(R"([
+        {"type":"rotate","cx":0,"cy":0,"radius":10,"fromDeg":0,"toDeg":90,"ms":15000},
+        {"type":"wait","ms":1}
+      ])"),
+      &waits, &error))
+      << error;
+  EXPECT_FALSE(CaptchaProgramWaitsFit(waits, nullptr));
+}
+
+// --- Text / token / key / arc (typing, fill and rotate answers) ---------------------
+
+TEST(CaptchaRulesTextTest, TypedTextIsPrintableAscii) {
+  EXPECT_TRUE(IsValidCaptchaTypedText("abc123"));
+  EXPECT_TRUE(IsValidCaptchaTypedText("a b!@#$%^&*()"));
+  EXPECT_TRUE(IsValidCaptchaTypedText(std::string(512, 'x')));
+  EXPECT_FALSE(IsValidCaptchaTypedText(""));
+  EXPECT_FALSE(IsValidCaptchaTypedText(std::string(513, 'x')));
+  EXPECT_FALSE(IsValidCaptchaTypedText("a\nb"));
+  EXPECT_FALSE(IsValidCaptchaTypedText("a\tb"));
+  EXPECT_FALSE(IsValidCaptchaTypedText(std::string("a\0b", 3)));
+  EXPECT_FALSE(IsValidCaptchaTypedText("\x7f"));
+  EXPECT_FALSE(IsValidCaptchaTypedText("caf\xc3\xa9"));  // non-ASCII
+}
+
+TEST(CaptchaRulesTextTest, ProgramKeyWhitelist) {
+  EXPECT_TRUE(IsValidCaptchaProgramKey("Enter"));
+  EXPECT_TRUE(IsValidCaptchaProgramKey("Tab"));
+  EXPECT_TRUE(IsValidCaptchaProgramKey("Escape"));
+  EXPECT_TRUE(IsValidCaptchaProgramKey("Backspace"));
+  EXPECT_TRUE(IsValidCaptchaProgramKey("Space"));
+  EXPECT_FALSE(IsValidCaptchaProgramKey("enter"));
+  EXPECT_FALSE(IsValidCaptchaProgramKey("F1"));
+  EXPECT_FALSE(IsValidCaptchaProgramKey(""));
+  EXPECT_FALSE(IsValidCaptchaProgramKey("Enter "));
+}
+
+TEST(CaptchaRulesTextTest, TokenBounds) {
+  EXPECT_TRUE(IsValidCaptchaToken(std::string(8, 'a')));
+  EXPECT_TRUE(IsValidCaptchaToken(std::string(8192, 'a')));
+  EXPECT_FALSE(IsValidCaptchaToken(std::string(7, 'a')));
+  EXPECT_FALSE(IsValidCaptchaToken(std::string(8193, 'a')));
+  EXPECT_FALSE(IsValidCaptchaToken(std::string("abcd\0efgh", 8)));
+  // Tokens are opaque: any non-NUL bytes are allowed (base64-ish payloads).
+  EXPECT_TRUE(IsValidCaptchaToken("eyJhbGciOiJIUzI1NiJ9.abc-_="));
+}
+
+TEST(CaptchaRulesArcTest, RadiusAndAnglesGiveTheArcPoints) {
+  const std::vector<CaptchaArcPoint> arc =
+      CaptchaArcPoints(0, 0, 100, 0, 90, 4);
+  ASSERT_EQ(arc.size(), 5u);
+  EXPECT_NEAR(arc.front().x, 100.0, 1e-9);
+  EXPECT_NEAR(arc.front().y, 0.0, 1e-9);
+  EXPECT_NEAR(arc.back().x, 0.0, 1e-6);
+  EXPECT_NEAR(arc.back().y, 100.0, 1e-9);
+  for (const CaptchaArcPoint& point : arc) {
+    EXPECT_NEAR(std::sqrt(point.x * point.x + point.y * point.y), 100.0, 1e-6);
+  }
+  // Clockwise on screen (y down): a negative angle goes up.
+  const std::vector<CaptchaArcPoint> up = CaptchaArcPoints(0, 0, 10, 0, -90, 2);
+  ASSERT_EQ(up.size(), 3u);
+  EXPECT_NEAR(up.back().y, -10.0, 1e-6);
+  // Degenerate input: no points; the step count is clamped, never zero.
+  EXPECT_TRUE(CaptchaArcPoints(0, 0, 0, 0, 90, 16).empty());
+  EXPECT_TRUE(CaptchaArcPoints(std::nan(""), 0, 10, 0, 90, 16).empty());
+  EXPECT_EQ(CaptchaArcPoints(0, 0, 10, 0, 90, 0).size(), 2u);
+  EXPECT_EQ(CaptchaArcPoints(0, 0, 10, 0, 90, 1000).size(), 65u);
+}
+
+TEST(CaptchaRulesArcTest, PointsStayInsideTheRoot) {
+  // Anchor at the root centre; a 40 px arc around it stays inside root + 16.
+  const double root_x = 400;
+  const double root_y = 300;
+  const double root_w = 200;
+  const double root_h = 100;
+  const double anchor_x = root_x + root_w / 2;
+  const double anchor_y = root_y + root_h / 2;
+  for (const CaptchaArcPoint& point :
+       CaptchaArcPoints(0, 0, 40, 0, 360, 16)) {
+    EXPECT_TRUE(CaptchaProgramPointInsideRoot(anchor_x + point.x,
+                                              anchor_y + point.y, root_x,
+                                              root_y, root_w, root_h));
+  }
+  // A radius that leaves the root + 16 px margin trips the same check.
+  bool any_outside = false;
+  for (const CaptchaArcPoint& point :
+       CaptchaArcPoints(0, 0, 200, 0, 360, 16)) {
+    if (!CaptchaProgramPointInsideRoot(anchor_x + point.x, anchor_y + point.y,
+                                       root_x, root_y, root_w, root_h)) {
+      any_outside = true;
+    }
+  }
+  EXPECT_TRUE(any_outside);
+}
 
 TEST(CaptchaRulesRateTest, SlidingWindowCapsAndRecovers) {
   std::deque<base::TimeTicks> calls;

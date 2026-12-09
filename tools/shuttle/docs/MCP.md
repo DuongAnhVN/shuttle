@@ -384,19 +384,44 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   every step coordinate is relative to the anchor's **rect centre** and must fall inside the challenge root expanded
   by 16 px — a point outside refuses the whole program with `outside-root` **before any input** (never clamped).
   Steps: `press`/`move`/`release`/`click{x, y, clickCount?}`, `wait{ms 0..15000}`, `read{selectors[1..8]}`,
-  `park`. A program ends either with `release` (then the transition-based verdict runs; the baseline is read
+  `park`, `key{key: Enter|Tab|Escape|Backspace|Space}`, `type{text: 1..512 printable ASCII}`, and
+  `rotate{cx, cy, radius, fromDeg, toDeg, ms 1..15000}` — a press at the point at `fromDeg` around the
+  anchor-relative centre `(cx, cy)`, ~16 arc moves to `toDeg` over `ms`, then the release; every arc point must stay
+  inside the root + 16 px (`outside-root`). A program ends either with `release` (then the transition-based verdict
+  runs; the baseline is read
   immediately before the first press) or with `park` as its last step: the button stays **down**, the tab stays
   locked, and the reply is `{challengeId, ruleHash, parked:true, lastIndex, reads}` where `reads` is the numeric
   `read-captcha-elements` shape of every read step. Caps: ≤ 300 steps counting reads, ≤ 15 s of **active** gesture
   time per stretch (button down and the program running), one active gesture browser-wide (`busy`), ≤ 3 admitted
   attempts per challenge per 10 minutes (`attempt-cap`), plus the usual liveness/root-sanity gates. The caller class
   (`admin` when the request carried a verified admin credential, `scoped` otherwise), rule identity, step count,
-  bounding box of the points and outcome go to a VLOG-only audit ring — never images.
+  bounding box of the points and outcome go to a VLOG-only audit ring — never images. The `anchor` may be an
+  `iframe` element inside the root (cross-origin included): the trusted-input path dispatches at viewport
+  coordinates on the challenge frame, so the iframe's own box is the click area (no `elementFromPoint` check).
 - **`continue-captcha-gesture {challengeId, steps, verify?}`**: finishes a parked program: the remaining
-  `move`/`wait`/`read` steps (no `press`/`click`/`park`), ending with `release`. A **fresh** verify baseline is read
+  `move`/`wait`/`read`/`key`/`type` steps (no `press`/`click`/`rotate`/`park`), ending with `release`. A **fresh**
+  verify baseline is read
   immediately before the resume (conditions already true there are inert), then the release and the usual verdict
   wait. The parked press must be continued within 30 s (`gesture-timeout` releases it and unlocks the tab);
   `no-session` without a parked program of that challenge. The resumed stretch gets its own ≤ 15 s active budget.
+- **`type-captcha-text {challengeId, selector?, text, submit?}`**: types text into a CAPTCHA input with **real key
+  events** through the frame's `RenderWidgetHost` (a `kKeyDown` carrying the character makes blink dispatch keydown +
+  keypress + textInput, followed by the keyup; 8..25 ms between characters) — never a synthetic `value` assignment.
+  `text` is 1..512 printable ASCII characters (`bad-text` otherwise). With `selector` the element is resolved
+  **inside the challenge root** and must be an input/textarea/contenteditable (`bad-target` otherwise) and is clicked
+  (trusted) to focus first; without it the challenge frame's focused element is used and `not-focused` is answered
+  when that frame is not focused. An optional `submit` selector inside the root is clicked (trusted, same path as the
+  reset click) after the last character. Reply `{challengeId, ruleHash, typed:<count>, submitted}` — the text is
+  never echoed. Gates: live challenge, root sanity, live frame, tab lock for the duration, one gesture browser-wide,
+  the acted-attempt window and ≤ 3 calls/minute per challenge.
+- **`fill-captcha-token {challengeId, selector, token, submit?}`**: writes a solver **token** into the page — the one
+  place a DOM write is allowed, because a reCAPTCHA/hCaptcha/Turnstile token captcha has no gesture and the token IS
+  the answer. A root-scoped isolated-world script sets `input.value` (or `textContent` for any other explicitly
+  targeted element) and dispatches `input` and `change` with `bubbles:true` so frameworks notice (same pattern the
+  page's own SDK uses); the token is passed as a JSON string literal, bounded to 8..8192 characters with no NUL
+  (`bad-token`), root-scoped, and never leaves the page again or appears in any reply. Reply `{challengeId,
+  ruleHash, filled:true, submitted}`, optional trusted `submit` click inside the root. Same gates and caps as
+  `type-captcha-text`.
 - **`discover-captcha-widget {targetId, maxCandidates? 1..8 (default 3)}`**: read-only reconnaissance of a tab that
   has **no rule yet**, so a rule can be written from the result. Runs in the main frame and every live child frame the
   primary page reaches (max 16) and answers

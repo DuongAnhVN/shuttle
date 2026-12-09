@@ -193,6 +193,12 @@ class CaptchaRegistry {
   // discover-captcha-widget: read-only reconnaissance of one tab (no rule
   // needed). Answers the candidate widgets per frame; no input, no events.
   void DiscoverWidget(const base::DictValue& args, ToolCallback callback);
+  // type-captcha-text: real key events into an in-root input/textarea/
+  // contenteditable (or the focused element), optional trusted submit click.
+  void TypeText(const base::DictValue& args, ToolCallback callback);
+  // fill-captcha-token: the one allowed DOM write (a solver token is the
+  // answer; no gesture exists), root-scoped and size-bounded, optional submit.
+  void FillToken(const base::DictValue& args, ToolCallback callback);
   void CancelChallenge(const std::string& challenge_id,
                        ToolCallback callback);
 
@@ -255,6 +261,9 @@ class CaptchaRegistry {
     // captures/minute, per challenge).
     std::deque<base::TimeTicks> element_reads;
     std::deque<base::TimeTicks> element_captures;
+    // type-captcha-text / fill-captcha-token: <=3 calls/minute per challenge
+    // (shared by both text/token tools).
+    std::deque<base::TimeTicks> text_calls;
     // Gesture program (ITEM 6): the parked session, its 30 s safety, the acted
     // attempt window (<=3 per 10 minutes) and the caller class for the audit.
     bool program_running = false;
@@ -263,6 +272,9 @@ class CaptchaRegistry {
     std::deque<base::TimeTicks> acted_attempts;
     std::string program_caller_class;
     std::string program_anchor;  // the anchor the parked run continues with
+    // True while a type-captcha-text / fill-captcha-token call is running (the
+    // same "one acting tool browser-wide" rule as a gesture program).
+    bool input_active = false;
 
     base::WeakPtrFactory<Challenge> weak_factory{this};  // must stay last
   };
@@ -344,6 +356,9 @@ class CaptchaRegistry {
                               uint64_t attempt);
   void ClearProgram(Challenge* challenge);
   bool AnyProgramActive() const;
+  // True while a type/fill call is acting on any challenge (one acting tool
+  // browser-wide, like a gesture program).
+  bool AnyInputActive() const;
 
   Challenge* FindLiveChallenge(content::WebContents* contents,
                                const std::string& frame_key,
@@ -423,6 +438,12 @@ class CaptchaRegistry {
   // (a second discovery of the same tab answers busy).
   std::map<std::string, std::deque<base::TimeTicks>> discover_calls_;
   std::set<std::string> discover_in_flight_;
+
+  // --- Text/token input (ITEM: type/fill answers) ----------------------------
+  void OnInputResult(base::WeakPtr<Challenge> challenge,
+                     uint64_t attempt,
+                     std::string tool,
+                     CaptchaExecResult result);
 
   // Must stay last.
   base::WeakPtrFactory<CaptchaRegistry> weak_factory_{this};

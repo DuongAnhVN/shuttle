@@ -1875,6 +1875,34 @@ constexpr Tool kTools[] = {
      captcha_tools::kDiscoverCaptchaWidgetArgs,
      &captcha_tools::DiscoverCaptchaWidgetTool,
      /*captcha_privileged=*/true},
+    {"type-captcha-text",
+     "Type text into a CAPTCHA input {challengeId, selector?, text, submit?}. "
+     "The selector (optional) must resolve inside the challenge root and be an "
+     "input/textarea/contenteditable (bad-target otherwise); it is clicked to "
+     "focus first. Without a selector the challenge frame's focused element is "
+     "used (not-focused when the frame is not focused). text is 1..512 "
+     "printable ASCII characters and is delivered as REAL key events through "
+     "the widget host (keydown + keypress/textInput + keyup), 8..25 ms apart. "
+     "An optional submit selector inside the root is clicked (trusted) after "
+     "the last character. Answers {challengeId, ruleHash, typed, submitted}; "
+     "never echoes the text. Trusted input: tab locked, one gesture "
+     "browser-wide, attempt-cap and <=3 calls/minute.",
+     captcha_tools::kTypeCaptchaTextArgs,
+     &captcha_tools::TypeCaptchaTextTool,
+     /*captcha_privileged=*/true},
+    {"fill-captcha-token",
+     "Write a solver TOKEN into the page {challengeId, selector, token, "
+     "submit?} - the one place a DOM write is allowed: a token captcha has no "
+     "gesture and the token IS the answer. The selector must resolve inside "
+     "the challenge root; input/textarea gets its value set, any other "
+     "targeted element gets textContent, then input and change (bubbles) are "
+     "dispatched so frameworks notice. token is 8..8192 characters, no NUL, "
+     "and is never echoed. An optional submit selector inside the root is "
+     "clicked (trusted) afterwards. Answers {challengeId, ruleHash, "
+     "filled:true, submitted}. Same gates and caps as type-captcha-text.",
+     captcha_tools::kFillCaptchaTokenArgs,
+     &captcha_tools::FillCaptchaTokenTool,
+     /*captcha_privileged=*/true},
     {"cancel-captcha-challenge",
      "Abandon an in-flight solve of a challenge: releases the held mouse "
      "button, unlocks the tab and answers the running solve (outcome error, "

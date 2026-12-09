@@ -239,6 +239,10 @@ struct CaptchaExecResult {
   int program_last_index = -1;
   int program_steps = 0;
   std::vector<std::string> program_reads;
+  // type-captcha-text / fill-captcha-token: characters typed and whether a
+  // submit selector was clicked afterwards.
+  int typed_chars = 0;
+  bool submitted = false;
   double program_box_min_x = 0;
   double program_box_min_y = 0;
   double program_box_max_x = 0;
@@ -323,6 +327,36 @@ class CaptchaExecutor final : public content::WebContentsObserver {
                        base::TimeTicks deadline,
                        base::OnceCallback<void(CaptchaExecResult)> callback);
 
+  // type-captcha-text: types `text` as real key events through the frame's
+  // RenderWidgetHost (blink synthesizes keydown + keypress + textInput from a
+  // kKeyDown carrying the character; the keyup follows), 8..25 ms apart. With a
+  // selector the element is resolved inside `root_selector`, checked to be an
+  // input/textarea/contenteditable (`bad-target` otherwise) and clicked to
+  // focus first; without one the frame's focused element is used and
+  // error/not-focused is answered when the frame is not focused. An optional
+  // submit selector is clicked (trusted) after the last character. Outcome
+  // "typed" with typed_chars/submitted, or error/<reason>.
+  void RunTyping(std::string_view root_selector,
+                 std::string_view selector,
+                 const std::string& text,
+                 std::string_view submit_selector,
+                 base::TimeTicks deadline,
+                 base::OnceCallback<void(CaptchaExecResult)> callback);
+
+  // fill-captcha-token: the ONE allowed DOM write. A token captcha has no
+  // gesture - the solver token IS the answer - so a root-scoped isolated-world
+  // script sets the element's value (input/textarea) or textContent and
+  // dispatches input/change (bubbles) so frameworks notice; the caller's
+  // selector is explicit, the write is root-scoped and size-bounded, and the
+  // outcome is "filled" (never echoing the token). An optional submit selector
+  // is clicked afterwards.
+  void RunTokenFill(std::string_view root_selector,
+                    std::string_view selector,
+                    const std::string& token,
+                    std::string_view submit_selector,
+                    base::TimeTicks deadline,
+                    base::OnceCallback<void(CaptchaExecResult)> callback);
+
   // Aborts a run in flight: releases an open press, then answers
   // unconfirmed/cancelled when input was sent, error/cancelled otherwise.
   // No-op once finished. Called before Run() it marks the executor, and the
@@ -332,12 +366,12 @@ class CaptchaExecutor final : public content::WebContentsObserver {
  private:
   // One step of the gesture schedule.
   struct GestureAction {
-    enum class Kind { kMove, kDown, kUp, kWait, kRead, kPark };
+    enum class Kind { kMove, kDown, kUp, kWait, kRead, kPark, kKey, kType };
     Kind kind = Kind::kMove;
     double css_x = 0;
     double css_y = 0;
     base::TimeDelta delay;  // pause BEFORE this action is delivered
-    size_t step = 0;        // program step index (kWait/kRead/kPark)
+    size_t step = 0;        // program step index (kWait/kRead/kPark/kKey/kType)
   };
 
   void StartGesture();
@@ -382,6 +416,21 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   void FinishProgramEnd();
   void StartProgramSchedule();
   void ScheduleNextAction();
+  // Typing / token fill (type-captcha-text, fill-captcha-token and the
+  // program's key/type steps).
+  enum class TypePhase { kNone, kFocusClick, kSubmitClick, kFillSubmit };
+  void StartTypingTarget();
+  void OnTypingTarget(base::Value value);
+  void BeginTyping();
+  void StartTypingText(const std::string& text, base::OnceClosure done);
+  void TypeNextChar();
+  void StartSubmitClick(const std::string& selector, TypePhase phase);
+  void OnSubmitTarget(base::Value value);
+  void FinishTyped();
+  void AfterTyping();
+  void AfterProgramType();
+  void OnTokenFillResult(base::Value value);
+  bool SendKeyPress(int windows_key_code, char16_t text, int dom_key);
   void PostPendingResult();
 
   void Finish(const std::string& outcome, const std::string& reason,
@@ -440,7 +489,7 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   size_t action_index_ = 0;
 
   // Crawl and click mode state (unused by Run()).
-  enum class Mode { kSlide, kCrawl, kClick, kProgram };
+  enum class Mode { kSlide, kCrawl, kClick, kProgram, kType, kFill };
   Mode mode_ = Mode::kSlide;
   CaptchaCrawlPlan crawl_;
   std::vector<CaptchaCrawlSample> crawl_samples_;
@@ -461,6 +510,22 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   int program_last_index_ = -1;
   // One compact JSON object per read element (see CaptchaExecResult).
   std::vector<std::string> program_reads_;
+  // Typing and token-fill state (type-captcha-text / fill-captcha-token).
+  std::string type_root_;
+  std::string type_selector_;
+  std::string type_submit_selector_;
+  std::string type_text_;
+  size_t type_index_ = 0;
+  int typed_count_ = 0;
+  bool submitted_ = false;
+  TypePhase type_phase_ = TypePhase::kNone;
+  std::string fill_token_;
+  // The paced character queue shared by the typing tool and the program's
+  // type step.
+  std::string typing_text_;
+  size_t typing_index_ = 0;
+  base::OnceClosure typing_done_;
+  base::OneShotTimer typing_timer_;
   double program_box_min_x_ = 0;
   double program_box_min_y_ = 0;
   double program_box_max_x_ = 0;

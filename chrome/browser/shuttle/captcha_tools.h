@@ -113,6 +113,23 @@ inline constexpr char kDiscoverCaptchaWidgetArgs[] = R"json({"type":"object","pr
   "maxCandidates":{"type":"integer","minimum":1,"maximum":8,"description":"Top-scored candidate containers to describe (default 3)."}},
   "required":["targetId"],"additionalProperties":false})json";
 
+// type-captcha-text / fill-captcha-token: the two answer shapes that are not a
+// gesture (typing and the solver token), both root-scoped with an optional
+// trusted submit click.
+inline constexpr char kTypeCaptchaTextArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge being answered (live, root-sane, unlocked)."},
+  "selector":{"type":"string","minLength":1,"maxLength":512,"description":"Optional input/textarea/contenteditable inside the challenge root to focus and type into. Absent: the challenge frame's currently focused element (the frame must be focused, else not-focused)."},
+  "text":{"type":"string","minLength":1,"maxLength":512,"description":"1..512 printable ASCII characters; typed as real key events through the widget host (keydown + keypress/textInput + keyup), 8..25 ms apart. Never echoed."},
+  "submit":{"type":"string","minLength":1,"maxLength":512,"description":"Optional selector inside the root to click (trusted input, same path as the reset click) after the last character."}},
+  "required":["challengeId","text"],"additionalProperties":false})json";
+
+inline constexpr char kFillCaptchaTokenArgs[] = R"json({"type":"object","properties":{
+  "challengeId":{"type":"string","description":"The challenge being answered (live, root-sane, unlocked)."},
+  "selector":{"type":"string","minLength":1,"maxLength":512,"description":"The element inside the challenge root that receives the token (usually a hidden input/textarea; any other element gets textContent)."},
+  "token":{"type":"string","minLength":8,"maxLength":8192,"description":"The solver token (reCAPTCHA/hCaptcha/Turnstile style). Written with a root-scoped value/textContent assignment plus input and change events (bubbles). Bounded to 8..8192 chars, no NUL; never echoed."},
+  "submit":{"type":"string","minLength":1,"maxLength":512,"description":"Optional selector inside the root to click (trusted input) after the write."}},
+  "required":["challengeId","selector","token"],"additionalProperties":false})json";
+
 // Handlers (the kTools signature). Registration lives in mcp_tools.cc.
 void SetCaptchaRulesTool(const ToolContext& context,
                          const base::DictValue& args,
@@ -159,6 +176,12 @@ void ContinueCaptchaGestureTool(const ToolContext& context,
 void DiscoverCaptchaWidgetTool(const ToolContext& context,
                                const base::DictValue& args,
                                ToolCallback callback);
+void TypeCaptchaTextTool(const ToolContext& context,
+                         const base::DictValue& args,
+                         ToolCallback callback);
+void FillCaptchaTokenTool(const ToolContext& context,
+                          const base::DictValue& args,
+                          ToolCallback callback);
 void CancelCaptchaChallengeTool(const ToolContext& context,
                                 const base::DictValue& args,
                                 ToolCallback callback);

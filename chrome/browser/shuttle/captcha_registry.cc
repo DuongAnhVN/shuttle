@@ -1764,6 +1764,15 @@ bool CaptchaRegistry::AnyProgramActive() const {
   return false;
 }
 
+bool CaptchaRegistry::AnyInputActive() const {
+  for (const auto& [id, challenge] : challenges_) {
+    if (challenge->input_active) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void CaptchaRegistry::ClearProgram(Challenge* challenge) {
   if (!challenge) {
     return;
@@ -1772,6 +1781,7 @@ void CaptchaRegistry::ClearProgram(Challenge* challenge) {
   challenge->program_running = false;
   challenge->program_parked = false;
   challenge->program_caller_class.clear();
+  challenge->input_active = false;
 }
 
 void CaptchaRegistry::LogGestureAudit(GestureAudit audit) {
@@ -1828,7 +1838,8 @@ void CaptchaRegistry::RunGesture(const base::DictValue& args,
   // One active gesture browser-wide; a live solve/crawl/capture also owns the
   // input of this tab.
   if (IsBusyState(challenge->state) || challenge->collect_in_flight ||
-      AnyCrawlActive() || AnyProgramActive() || diagnostics_in_flight_ > 0) {
+      AnyCrawlActive() || AnyProgramActive() || AnyInputActive() ||
+      diagnostics_in_flight_ > 0) {
     std::move(callback).Run(ToolResult::Error("busy"));
     return;
   }
@@ -2094,6 +2105,210 @@ void CaptchaRegistry::DiscoverWidget(const base::DictValue& args,
                 ToolResult::Json(base::Value(std::move(value))));
           },
           weak_factory_.GetWeakPtr(), *target, std::move(callback)));
+}
+
+void CaptchaRegistry::TypeText(const base::DictValue& args,
+                               ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  const std::string* text = args.FindString("text");
+  const std::string* selector = args.FindString("selector");
+  const std::string* submit = args.FindString("submit");
+  if (!id || id->empty()) {
+    std::move(callback).Run(
+        ToolResult::Error("type-captcha-text needs {challengeId, text}"));
+    return;
+  }
+  if (!text || !IsValidCaptchaTypedText(*text)) {
+    std::move(callback).Run(ToolResult::Error(
+        "bad-text: text is 1..512 printable characters"));
+    return;
+  }
+  if (selector && !selector->empty() &&
+      !IsValidCaptchaActionSelector(*selector)) {
+    std::move(callback).Run(ToolResult::Error("bad-selector"));
+    return;
+  }
+  if (submit && !submit->empty() && !IsValidCaptchaActionSelector(*submit)) {
+    std::move(callback).Run(ToolResult::Error("bad-selector"));
+    return;
+  }
+  auto it = challenges_.find(*id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(ToolResult::Error("challenge-not-found: " + *id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + *id));
+    return;
+  }
+  if (IsBusyState(challenge->state) || challenge->collect_in_flight ||
+      AnyCrawlActive() || AnyProgramActive() || AnyInputActive() ||
+      diagnostics_in_flight_ > 0) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  content::RenderFrameHost* frame = nullptr;
+  const std::string problem = ElementToolProblem(challenge, &frame);
+  if (!problem.empty()) {
+    std::move(callback).Run(ToolResult::Error(problem));
+    return;
+  }
+  // Acting tools share the 3-per-10-minute acted-attempt window, plus the
+  // <=3 calls/minute admission of the text/token tools.
+  if (!CaptchaRateAllow(&challenge->acted_attempts, base::TimeTicks::Now(),
+                        base::Minutes(10), 3)) {
+    std::move(callback).Run(ToolResult::Error("attempt-cap"));
+    return;
+  }
+  if (!CaptchaRateAllow(&challenge->text_calls, base::TimeTicks::Now(),
+                        base::Minutes(1), 3)) {
+    std::move(callback).Run(ToolResult::Error("rate-limited"));
+    return;
+  }
+  challenge->state = "executing";
+  challenge->solve_finished = false;
+  challenge->retire_after_solve = false;
+  challenge->solve_started = base::TimeTicks::Now();
+  challenge->input_active = true;
+  const uint64_t attempt = ++challenge->attempt;
+  challenge->solve_callback = std::move(callback);
+  challenge->solve_watchdog.Start(
+      FROM_HERE, kCaptchaActiveGestureLimit + base::Seconds(5),
+      base::BindOnce(&CaptchaRegistry::OnSolveDeadline,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt));
+  challenge->executor =
+      std::make_unique<CaptchaExecutor>(challenge->contents, frame);
+  challenge->executor->RunTyping(
+      challenge->rule.detect.root, selector ? *selector : std::string(), *text,
+      submit ? *submit : std::string(),
+      base::TimeTicks::Now() + kCaptchaActiveGestureLimit,
+      base::BindOnce(&CaptchaRegistry::OnInputResult,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt,
+                     std::string("type")));
+}
+
+void CaptchaRegistry::FillToken(const base::DictValue& args,
+                                ToolCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const std::string* id = args.FindString("challengeId");
+  const std::string* selector = args.FindString("selector");
+  const std::string* token = args.FindString("token");
+  const std::string* submit = args.FindString("submit");
+  if (!id || id->empty() || !selector || selector->empty()) {
+    std::move(callback).Run(ToolResult::Error(
+        "fill-captcha-token needs {challengeId, selector, token}"));
+    return;
+  }
+  if (!token || !IsValidCaptchaToken(*token)) {
+    std::move(callback).Run(
+        ToolResult::Error("bad-token: token is 8..8192 characters, no NUL"));
+    return;
+  }
+  if (!IsValidCaptchaActionSelector(*selector) ||
+      (submit && !submit->empty() && !IsValidCaptchaActionSelector(*submit))) {
+    std::move(callback).Run(ToolResult::Error("bad-selector"));
+    return;
+  }
+  auto it = challenges_.find(*id);
+  if (it == challenges_.end()) {
+    std::move(callback).Run(ToolResult::Error("challenge-not-found: " + *id));
+    return;
+  }
+  Challenge* challenge = it->second.get();
+  if (!IsLiveState(challenge->state)) {
+    std::move(callback).Run(ToolResult::Error("challenge-gone: " + *id));
+    return;
+  }
+  if (IsBusyState(challenge->state) || challenge->collect_in_flight ||
+      AnyCrawlActive() || AnyProgramActive() || AnyInputActive() ||
+      diagnostics_in_flight_ > 0) {
+    std::move(callback).Run(ToolResult::Error("busy"));
+    return;
+  }
+  content::RenderFrameHost* frame = nullptr;
+  const std::string problem = ElementToolProblem(challenge, &frame);
+  if (!problem.empty()) {
+    std::move(callback).Run(ToolResult::Error(problem));
+    return;
+  }
+  if (!CaptchaRateAllow(&challenge->acted_attempts, base::TimeTicks::Now(),
+                        base::Minutes(10), 3)) {
+    std::move(callback).Run(ToolResult::Error("attempt-cap"));
+    return;
+  }
+  if (!CaptchaRateAllow(&challenge->text_calls, base::TimeTicks::Now(),
+                        base::Minutes(1), 3)) {
+    std::move(callback).Run(ToolResult::Error("rate-limited"));
+    return;
+  }
+  challenge->state = "executing";
+  challenge->solve_finished = false;
+  challenge->retire_after_solve = false;
+  challenge->solve_started = base::TimeTicks::Now();
+  challenge->input_active = true;
+  const uint64_t attempt = ++challenge->attempt;
+  challenge->solve_callback = std::move(callback);
+  challenge->solve_watchdog.Start(
+      FROM_HERE, kCaptchaActiveGestureLimit + base::Seconds(5),
+      base::BindOnce(&CaptchaRegistry::OnSolveDeadline,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt));
+  challenge->executor =
+      std::make_unique<CaptchaExecutor>(challenge->contents, frame);
+  challenge->executor->RunTokenFill(
+      challenge->rule.detect.root, *selector, *token,
+      submit ? *submit : std::string(),
+      base::TimeTicks::Now() + kCaptchaActiveGestureLimit,
+      base::BindOnce(&CaptchaRegistry::OnInputResult,
+                     weak_factory_.GetWeakPtr(),
+                     challenge->weak_factory.GetWeakPtr(), attempt,
+                     std::string("fill")));
+}
+
+void CaptchaRegistry::OnInputResult(base::WeakPtr<Challenge> challenge,
+                                    uint64_t attempt,
+                                    std::string tool,
+                                    CaptchaExecResult result) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Challenge* ch = challenge.get();
+  if (!ch) {
+    return;
+  }
+  if (ch->attempt != attempt || ch->solve_finished) {
+    return;  // an abort already answered this attempt
+  }
+  RetireExecutor(&ch->executor);
+  ch->solve_finished = true;
+  ch->solve_watchdog.Stop();
+  ch->input_active = false;
+  if (ch->state == "executing") {
+    ch->state = "captured";
+  }
+  ToolCallback callback = std::move(ch->solve_callback);
+  if (!callback) {
+    return;
+  }
+  const bool typed = tool == "type";
+  const bool ok = typed ? result.outcome == "typed" : result.outcome == "filled";
+  if (!ok) {
+    std::move(callback).Run(ToolResult::Error(
+        result.reason.empty() ? result.outcome : result.reason));
+    return;
+  }
+  base::DictValue value;
+  value.Set("challengeId", ch->id);
+  value.Set("ruleHash", ch->rule_hash);
+  if (typed) {
+    value.Set("typed", result.typed_chars);
+  } else {
+    value.Set("filled", true);
+  }
+  value.Set("submitted", result.submitted);
+  std::move(callback).Run(ToolResult::Json(base::Value(std::move(value))));
 }
 
 void CaptchaRegistry::OnSolved(base::WeakPtr<Challenge> challenge,
