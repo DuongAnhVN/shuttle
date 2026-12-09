@@ -515,7 +515,6 @@ class CaptchaExecutor final : public content::WebContentsObserver {
   std::string type_selector_;
   std::string type_submit_selector_;
   std::string type_text_;
-  size_t type_index_ = 0;
   int typed_count_ = 0;
   bool submitted_ = false;
   TypePhase type_phase_ = TypePhase::kNone;

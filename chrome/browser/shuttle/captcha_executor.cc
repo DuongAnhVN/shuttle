@@ -764,6 +764,11 @@ void CaptchaExecutor::StartMappedGesture() {
     case Mode::kProgram:
       ReadProgramFrame();
       return;
+    case Mode::kType:
+    case Mode::kFill:
+      // Typing and token fill run their own scripts; nothing to map here.
+      Finish("error", "internal-error", "mode has no mapped gesture");
+      return;
   }
 }
 
