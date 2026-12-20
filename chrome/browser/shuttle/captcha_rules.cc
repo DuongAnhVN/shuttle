@@ -1,4 +1,4 @@
-﻿// Copyright 2026 Silkweave
+// Copyright 2026 Silkweave
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -956,7 +956,8 @@ bool ParseCaptchaProgramSteps(const base::ListValue& steps,
         return fail(prefix + base::StrCat({"unknown key ", key}));
       }
       const bool allowed =
-          (key == "x" || key == "y") ? needs_point
+          key == "type"               ? true
+          : (key == "x" || key == "y") ? needs_point
           : key == "clickCount"     ? step.kind == CaptchaProgramStepKind::kClick
           : key == "ms"             ? (step.kind == CaptchaProgramStepKind::kWait ||
                                        is_rotate)

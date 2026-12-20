@@ -1322,7 +1322,9 @@ void CaptchaExecutor::RunProgram(
            "the deadline had passed before RunProgram()");
     return;
   }
-  ReadProgramFrame();
+  // Map the frame onto its widget first (offset + zoom): without it
+  // SendMouseEvent() refuses every event and the first press fails.
+  BeginMapping();
 }
 
 void CaptchaExecutor::ContinueProgram(
