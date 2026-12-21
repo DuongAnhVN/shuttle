@@ -524,6 +524,23 @@ RenderWidgetHostImpl::RenderWidgetHostImpl(
   }
 }
 
+struct RenderWidgetHostImpl::ShuttleDragState {
+  bool armed = false;
+  bool active = false;
+  bool entered = false;
+  bool pending_drop = false;
+  DropData data;
+  blink::DragOperationsMask mask = {};
+  ui::mojom::DragOperation operation = ui::mojom::DragOperation::kNone;
+  gfx::PointF last_widget_pos;
+  gfx::PointF last_screen_pos;
+  int updating = 0;
+  std::optional<WebMouseEvent> last_move_event;
+  gfx::PointF pending_drop_widget_pos;
+  gfx::PointF pending_drop_screen_pos;
+  int pending_drop_modifiers = 0;
+};
+
 RenderWidgetHostImpl::~RenderWidgetHostImpl() {
   base::ScopedUmaHistogramTimer histogram_timer(
       "Navigation.RenderWidgetHostDestructor");
@@ -2026,23 +2043,6 @@ void RenderWidgetHostImpl::RemoveMouseEventCallback(
     const MouseEventCallback& callback) {
   std::erase(mouse_event_callbacks_, callback);
 }
-
-struct RenderWidgetHostImpl::ShuttleDragState {
-  bool armed = false;
-  bool active = false;
-  bool entered = false;
-  bool pending_drop = false;
-  DropData data;
-  blink::DragOperationsMask mask = {};
-  ui::mojom::DragOperation operation = ui::mojom::DragOperation::kNone;
-  gfx::PointF last_widget_pos;
-  gfx::PointF last_screen_pos;
-  int updating = 0;
-  std::optional<WebMouseEvent> last_move_event;
-  gfx::PointF pending_drop_widget_pos;
-  gfx::PointF pending_drop_screen_pos;
-  int pending_drop_modifiers = 0;
-};
 
 void RenderWidgetHostImpl::SetShuttleDragArmed(bool armed) {
   if (armed) {
