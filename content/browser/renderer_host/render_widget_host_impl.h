@@ -286,6 +286,7 @@ class CONTENT_EXPORT RenderWidgetHostImpl
       const KeyPressEventCallback& callback) override;
   void AddMouseEventCallback(const MouseEventCallback& callback) override;
   void RemoveMouseEventCallback(const MouseEventCallback& callback) override;
+  void SetShuttleDragArmed(bool armed) override;
   void AddSuppressShowingImeCallback(
       const SuppressShowingImeCallback& callback) override;
   void RemoveSuppressShowingImeCallback(
@@ -1734,6 +1735,21 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   std::optional<InitialFrameSinkPipes> initial_frame_sink_pipes_;
 
   std::optional<GlobalRenderFrameHostId> popup_creator_frame_id_;
+
+  struct ShuttleDragState;
+  bool HandleShuttleDragMouseEvent(const blink::WebMouseEvent& mouse_event);
+  void UpdateShuttleDrag(const gfx::PointF& widget_pos,
+                         const gfx::PointF& screen_pos,
+                         int modifiers);
+  void OnShuttleDragUpdated(ui::mojom::DragOperation operation,
+                            bool document_is_handling_drag);
+  void FinishShuttleDrag(const gfx::PointF& widget_pos,
+                         const gfx::PointF& screen_pos,
+                         int modifiers);
+  void CompleteShuttleDrag(const gfx::PointF& widget_pos,
+                           const gfx::PointF& screen_pos,
+                           int modifiers);
+  std::unique_ptr<ShuttleDragState> shuttle_drag_;
 
   base::WeakPtrFactory<RenderWidgetHostImpl> weak_factory_{this};
 };

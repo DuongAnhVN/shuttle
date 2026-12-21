@@ -228,6 +228,11 @@ class CONTENT_EXPORT RenderWidgetHost {
   virtual void AddMouseEventCallback(const MouseEventCallback& callback) = 0;
   virtual void RemoveMouseEventCallback(const MouseEventCallback& callback) = 0;
 
+  // Arms or disarms native drag-and-drop emulation for synthetic mouse
+  // gestures (used by Shuttle's CaptchaExecutor when dragging draggable DOM
+  // elements without going through OS/Aura drag loops).
+  virtual void SetShuttleDragArmed(bool armed) {}
+
   // Adds a callback that, when it returns true, will suppress IME
   // display.
   using SuppressShowingImeCallback = base::RepeatingCallback<bool()>;

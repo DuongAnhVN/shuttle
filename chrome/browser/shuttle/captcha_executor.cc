@@ -619,6 +619,11 @@ CaptchaExecutor::~CaptchaExecutor() {
   watchdog_.Stop();
   verify_deadline_.Stop();
   ReleasePressed();
+  if (frame_) {
+    if (content::RenderWidgetHost* widget = frame_->GetRenderWidgetHost()) {
+      widget->SetShuttleDragArmed(false);
+    }
+  }
   // The Run() callback is deliberately NOT run after destruction: the posted
   // DeliverResult is weak-bound and dies with this object, and callback_ is
   // dropped here.
@@ -2428,6 +2433,9 @@ bool CaptchaExecutor::SendMouseEvent(GestureAction::Kind kind,
   }
   event.SetPositionInScreen(in_screen);
   event.force = 0.0f;  // like CDP-injected mouse events (input_handler.cc:509)
+  if (kind == GestureAction::Kind::kDown) {
+    widget->SetShuttleDragArmed(true);
+  }
   widget->ForwardMouseEvent(event);
   last_x_ = css_x;
   last_y_ = css_y;
@@ -2465,6 +2473,11 @@ void CaptchaExecutor::Finish(const std::string& outcome,
   // The guarantee, whatever path leaves this run: no button of ours stays
   // down (contract §2: the button is ALWAYS released).
   ReleasePressed();
+  if (frame_) {
+    if (content::RenderWidgetHost* widget = frame_->GetRenderWidgetHost()) {
+      widget->SetShuttleDragArmed(false);
+    }
+  }
 
   CaptchaExecResult result;
   result.outcome = outcome;

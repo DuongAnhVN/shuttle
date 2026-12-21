@@ -1691,6 +1691,10 @@ void RenderWidgetHostImpl::ForwardMouseEventWithLatencyInfo(
     }
   }
 
+  if (HandleShuttleDragMouseEvent(mouse_event)) {
+    return;
+  }
+
   if (IsIgnoringWebInputEvents(mouse_event)) {
     return;
   }
@@ -2021,6 +2025,158 @@ void RenderWidgetHostImpl::AddMouseEventCallback(
 void RenderWidgetHostImpl::RemoveMouseEventCallback(
     const MouseEventCallback& callback) {
   std::erase(mouse_event_callbacks_, callback);
+}
+
+struct RenderWidgetHostImpl::ShuttleDragState {
+  bool armed = false;
+  bool active = false;
+  bool entered = false;
+  bool pending_drop = false;
+  DropData data;
+  blink::DragOperationsMask mask = {};
+  ui::mojom::DragOperation operation = ui::mojom::DragOperation::kNone;
+  gfx::PointF last_widget_pos;
+  gfx::PointF last_screen_pos;
+  int updating = 0;
+  std::optional<WebMouseEvent> last_move_event;
+  gfx::PointF pending_drop_widget_pos;
+  gfx::PointF pending_drop_screen_pos;
+  int pending_drop_modifiers = 0;
+};
+
+void RenderWidgetHostImpl::SetShuttleDragArmed(bool armed) {
+  if (armed) {
+    if (shuttle_drag_ && shuttle_drag_->active) {
+      const gfx::PointF pos = shuttle_drag_->last_widget_pos;
+      const gfx::PointF screen = shuttle_drag_->last_screen_pos;
+      shuttle_drag_.reset();
+      DragTargetDragLeave(pos, screen);
+      DragSourceEndedAt(pos, screen, ui::mojom::DragOperation::kNone,
+                        base::DoNothing());
+    }
+    if (!shuttle_drag_) {
+      shuttle_drag_ = std::make_unique<ShuttleDragState>();
+    }
+    shuttle_drag_->armed = true;
+    shuttle_drag_->last_move_event.reset();
+    return;
+  }
+
+  if (!shuttle_drag_) {
+    return;
+  }
+  if (shuttle_drag_->active && shuttle_drag_->pending_drop) {
+    // Release already arrived; let OnShuttleDragUpdated finish the drop.
+    shuttle_drag_->armed = false;
+    return;
+  }
+  if (shuttle_drag_->active) {
+    const gfx::PointF pos = shuttle_drag_->last_widget_pos;
+    const gfx::PointF screen = shuttle_drag_->last_screen_pos;
+    shuttle_drag_.reset();
+    DragTargetDragLeave(pos, screen);
+    DragSourceEndedAt(pos, screen, ui::mojom::DragOperation::kNone,
+                      base::DoNothing());
+    return;
+  }
+  shuttle_drag_.reset();
+}
+
+bool RenderWidgetHostImpl::HandleShuttleDragMouseEvent(
+    const WebMouseEvent& mouse_event) {
+  if (!shuttle_drag_) {
+    return false;
+  }
+  if (!shuttle_drag_->active) {
+    if (!shuttle_drag_->armed) {
+      return false;
+    }
+    if (mouse_event.GetType() == WebInputEvent::Type::kMouseMove) {
+      shuttle_drag_->last_move_event = mouse_event;
+    } else if (mouse_event.GetType() == WebInputEvent::Type::kMouseUp) {
+      shuttle_drag_->last_move_event.reset();
+    }
+    return false;
+  }
+
+  if (mouse_event.GetType() == WebInputEvent::Type::kMouseMove) {
+    UpdateShuttleDrag(mouse_event.PositionInWidget(),
+                      mouse_event.PositionInScreen(),
+                      mouse_event.GetModifiers());
+    return true;
+  }
+  if (mouse_event.GetType() == WebInputEvent::Type::kMouseUp) {
+    FinishShuttleDrag(mouse_event.PositionInWidget(),
+                      mouse_event.PositionInScreen(),
+                      mouse_event.GetModifiers());
+    return true;
+  }
+  return false;
+}
+
+void RenderWidgetHostImpl::UpdateShuttleDrag(const gfx::PointF& widget_pos,
+                                             const gfx::PointF& screen_pos,
+                                             int modifiers) {
+  if (!shuttle_drag_ || !shuttle_drag_->active) {
+    return;
+  }
+  shuttle_drag_->last_widget_pos = widget_pos;
+  shuttle_drag_->last_screen_pos = screen_pos;
+  if (!shuttle_drag_->entered) {
+    shuttle_drag_->entered = true;
+    DragTargetDragEnter(shuttle_drag_->data, widget_pos, screen_pos,
+                        shuttle_drag_->mask, modifiers, base::DoNothing());
+  }
+  ++shuttle_drag_->updating;
+  DragTargetDragOver(widget_pos, screen_pos, shuttle_drag_->mask, modifiers,
+                     base::BindOnce(&RenderWidgetHostImpl::OnShuttleDragUpdated,
+                                    weak_factory_.GetWeakPtr()));
+}
+
+void RenderWidgetHostImpl::OnShuttleDragUpdated(
+    ui::mojom::DragOperation operation,
+    bool document_is_handling_drag) {
+  if (!shuttle_drag_ || !shuttle_drag_->active) {
+    return;
+  }
+  shuttle_drag_->operation = operation;
+  shuttle_drag_->data.operation = operation;
+  shuttle_drag_->data.document_is_handling_drag = document_is_handling_drag;
+  --shuttle_drag_->updating;
+  if (shuttle_drag_->updating == 0 && shuttle_drag_->pending_drop) {
+    CompleteShuttleDrag(shuttle_drag_->pending_drop_widget_pos,
+                        shuttle_drag_->pending_drop_screen_pos,
+                        shuttle_drag_->pending_drop_modifiers);
+  }
+}
+
+void RenderWidgetHostImpl::FinishShuttleDrag(const gfx::PointF& widget_pos,
+                                             const gfx::PointF& screen_pos,
+                                             int modifiers) {
+  if (!shuttle_drag_ || !shuttle_drag_->active) {
+    return;
+  }
+  if (shuttle_drag_->updating > 0) {
+    shuttle_drag_->pending_drop = true;
+    shuttle_drag_->pending_drop_widget_pos = widget_pos;
+    shuttle_drag_->pending_drop_screen_pos = screen_pos;
+    shuttle_drag_->pending_drop_modifiers = modifiers;
+    return;
+  }
+  CompleteShuttleDrag(widget_pos, screen_pos, modifiers);
+}
+
+void RenderWidgetHostImpl::CompleteShuttleDrag(const gfx::PointF& widget_pos,
+                                               const gfx::PointF& screen_pos,
+                                               int modifiers) {
+  if (!shuttle_drag_ || !shuttle_drag_->active) {
+    return;
+  }
+  DropData data = std::move(shuttle_drag_->data);
+  const ui::mojom::DragOperation op = shuttle_drag_->operation;
+  shuttle_drag_.reset();
+  DragTargetDrop(data, widget_pos, screen_pos, modifiers, base::DoNothing());
+  DragSourceEndedAt(widget_pos, screen_pos, op, base::DoNothing());
 }
 
 void RenderWidgetHostImpl::AddSuppressShowingImeCallback(
@@ -3215,6 +3371,33 @@ void RenderWidgetHostImpl::StartDragging(
         frame_tree_->root(), filtered_data, std::move(drag_data),
         drag_operations_mask, &intercepted);
     if (intercepted) {
+      return;
+    }
+  }
+
+  if (shuttle_drag_) {
+    if (shuttle_drag_->active) {
+      return;
+    }
+    if (shuttle_drag_->armed) {
+      if (!shuttle_drag_->last_move_event) {
+        shuttle_drag_.reset();
+        DragSourceSystemDragEnded();
+        return;
+      }
+      shuttle_drag_->active = true;
+      shuttle_drag_->entered = false;
+      shuttle_drag_->pending_drop = false;
+      shuttle_drag_->updating = 0;
+      shuttle_drag_->data = filtered_data;
+      shuttle_drag_->data.view_id = GetRoutingID();
+      shuttle_drag_->mask = drag_operations_mask;
+      shuttle_drag_->operation = ui::mojom::DragOperation::kNone;
+      const WebMouseEvent first_move = *shuttle_drag_->last_move_event;
+      shuttle_drag_->last_move_event.reset();
+      UpdateShuttleDrag(first_move.PositionInWidget(),
+                        first_move.PositionInScreen(),
+                        first_move.GetModifiers());
       return;
     }
   }
