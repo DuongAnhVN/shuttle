@@ -428,6 +428,23 @@ RenderWidgetHostImpl::InitialFrameSinkPipes&
 RenderWidgetHostImpl::InitialFrameSinkPipes::operator=(
     InitialFrameSinkPipes&&) = default;
 
+struct RenderWidgetHostImpl::ShuttleDragState {
+  bool armed = false;
+  bool active = false;
+  bool entered = false;
+  bool pending_drop = false;
+  DropData data;
+  blink::DragOperationsMask mask = {};
+  ui::mojom::DragOperation operation = ui::mojom::DragOperation::kNone;
+  gfx::PointF last_widget_pos;
+  gfx::PointF last_screen_pos;
+  int updating = 0;
+  std::optional<WebMouseEvent> last_move_event;
+  gfx::PointF pending_drop_widget_pos;
+  gfx::PointF pending_drop_screen_pos;
+  int pending_drop_modifiers = 0;
+};
+
 RenderWidgetHostImpl::RenderWidgetHostImpl(
     FrameTree* frame_tree,
     bool self_owned,
@@ -523,23 +540,6 @@ RenderWidgetHostImpl::RenderWidgetHostImpl(
     NotifyVizOfPageVisibilityUpdates();
   }
 }
-
-struct RenderWidgetHostImpl::ShuttleDragState {
-  bool armed = false;
-  bool active = false;
-  bool entered = false;
-  bool pending_drop = false;
-  DropData data;
-  blink::DragOperationsMask mask = {};
-  ui::mojom::DragOperation operation = ui::mojom::DragOperation::kNone;
-  gfx::PointF last_widget_pos;
-  gfx::PointF last_screen_pos;
-  int updating = 0;
-  std::optional<WebMouseEvent> last_move_event;
-  gfx::PointF pending_drop_widget_pos;
-  gfx::PointF pending_drop_screen_pos;
-  int pending_drop_modifiers = 0;
-};
 
 RenderWidgetHostImpl::~RenderWidgetHostImpl() {
   base::ScopedUmaHistogramTimer histogram_timer(
