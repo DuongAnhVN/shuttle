@@ -214,7 +214,7 @@ void FontCache::SetPersonaFontAllowlist(
   set.clear();
   if (enabled) {
     for (const std::string& family : families) {
-      String lower = String::FromUTF8(std::string_view(family)).ToAsciiLower();
+      String lower = String::FromUTF8(base::as_byte_span(family)).ToAsciiLower();
       if (!lower.empty()) {
         set.insert(lower);
       }
@@ -292,7 +292,7 @@ bool FontCache::IsPlatformFontUniqueNameMatchAvailable(
     for (const String& allowed : PersonaFontAllowlistSet()) {
       if (lower_unique == allowed ||
           (lower_unique.length() > allowed.length() &&
-           lower_unique.StartsWith(allowed) &&
+           lower_unique.StartsWithIgnoringAsciiCase(allowed) &&
            (lower_unique[allowed.length()] == ' ' ||
             lower_unique[allowed.length()] == '-'))) {
         matched = true;
