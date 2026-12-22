@@ -214,7 +214,7 @@ void FontCache::SetPersonaFontAllowlist(
   set.clear();
   if (enabled) {
     for (const std::string& family : families) {
-      String lower = String::FromUTF8(family).LowerASCII();
+      String lower = String::FromUTF8(std::string_view(family)).ToAsciiLower();
       if (!lower.empty()) {
         set.insert(lower);
       }
@@ -234,7 +234,7 @@ bool FontCache::IsFontFamilyAllowedByPersona(const AtomicString& family) {
   if (!PersonaFontAllowlistEnabledState()) {
     return true;
   }
-  String lower = family.GetString().LowerASCII();
+  String lower = family.GetString().ToAsciiLower();
   if (IsGenericFamilyName(lower)) {
     return true;
   }
@@ -287,11 +287,14 @@ bool FontCache::IsPlatformFontUniqueNameMatchAvailable(
   }
   if (IsPersonaFontAllowlistEnabled()) {
     base::AutoLock locker(PersonaFontLock());
-    String lower_unique = unique_font_name.GetString().LowerASCII();
+    String lower_unique = unique_font_name.GetString().ToAsciiLower();
     bool matched = false;
     for (const String& allowed : PersonaFontAllowlistSet()) {
-      if (lower_unique == allowed || lower_unique.StartsWith(allowed + " ") ||
-          lower_unique.StartsWith(allowed + "-")) {
+      if (lower_unique == allowed ||
+          (lower_unique.length() > allowed.length() &&
+           lower_unique.StartsWith(allowed) &&
+           (lower_unique[allowed.length()] == ' ' ||
+            lower_unique[allowed.length()] == '-'))) {
         matched = true;
         break;
       }
