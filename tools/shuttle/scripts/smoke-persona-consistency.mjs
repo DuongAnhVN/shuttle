@@ -145,11 +145,18 @@ try {
   check('no seed in get-fingerprint', !fpText.includes('"seed"'));
 
   const agent = await call('create-agent', { name: 'persona-consistency' });
+  cleanup(async () => {
+    try { await call('delete-agent', { agentId: agent.agentId }); } catch {}
+  });
   const session = await call('open-session', { agentId: agent.agentId });
+  cleanup(async () => {
+    try { await call('close-session', { sessionId: session.sessionId }); } catch {}
+  });
   const tab = await call('allocate-tab', { sessionId: session.sessionId });
   await call('navigate-tab', { targetId: tab.targetId, url: baseUrl });
 
-  const report = await cdp(tab.cdpUrl, 'Runtime.evaluate', {
+  const client = await cdp(tab.cdpUrl);
+  const report = (await client.send('Runtime.evaluate', {
     awaitPromise: true,
     returnByValue: true,
     expression: `(async () => {
@@ -211,7 +218,7 @@ try {
         frame, dw, sw, regSw,
       };
     })()`,
-  });
+  }))?.result;
 
   const v = report?.result?.value;
   check('page report collected', !!v?.page);
@@ -235,7 +242,6 @@ try {
   }
 } finally {
   server.close();
-  await cleanup();
 }
 
 finish();
