@@ -107,6 +107,14 @@ constexpr char kWebgl[] = "webgl";
 constexpr char kVendor[] = "vendor";
 constexpr char kRenderer[] = "renderer";
 constexpr size_t kMaxWebglStringLength = 200;
+constexpr char kProtection[] = "protection";
+constexpr char kLevel[] = "level";
+constexpr char kFonts[] = "fonts";
+constexpr char kMode[] = "mode";
+constexpr char kFamilies[] = "families";
+constexpr char kWebrtc[] = "webrtc";
+constexpr size_t kMaxFontAllowlistEntries = 128;
+constexpr size_t kMaxFontFamilyBytes = 100;
 // "version" is shared between the top level and "browser".
 
 constexpr std::array<double, 6> kDeviceMemories = {0.25, 0.5, 1, 2, 4, 8};
@@ -753,6 +761,24 @@ FingerprintPersona::WebGL& FingerprintPersona::WebGL::operator=(WebGL&&) =
     default;
 FingerprintPersona::WebGL::~WebGL() = default;
 
+FingerprintPersona::Protection::Fonts::Fonts() = default;
+FingerprintPersona::Protection::Fonts::Fonts(const Fonts&) = default;
+FingerprintPersona::Protection::Fonts&
+FingerprintPersona::Protection::Fonts::operator=(const Fonts&) = default;
+FingerprintPersona::Protection::Fonts::Fonts(Fonts&&) = default;
+FingerprintPersona::Protection::Fonts&
+FingerprintPersona::Protection::Fonts::operator=(Fonts&&) = default;
+FingerprintPersona::Protection::Fonts::~Fonts() = default;
+
+FingerprintPersona::Protection::Protection() = default;
+FingerprintPersona::Protection::Protection(const Protection&) = default;
+FingerprintPersona::Protection& FingerprintPersona::Protection::operator=(
+    const Protection&) = default;
+FingerprintPersona::Protection::Protection(Protection&&) = default;
+FingerprintPersona::Protection& FingerprintPersona::Protection::operator=(
+    Protection&&) = default;
+FingerprintPersona::Protection::~Protection() = default;
+
 StoredFingerprintPersona::StoredFingerprintPersona() = default;
 StoredFingerprintPersona::StoredFingerprintPersona(
     const StoredFingerprintPersona&) = default;
@@ -1029,6 +1055,42 @@ std::string CheckFingerprintPersona(const FingerprintPersona& persona) {
   if (screen.color_depth != 24 && screen.color_depth != 30) {
     return "screen colorDepth must be 24 or 30";
   }
+  const FingerprintPersona::Protection& prot = persona.protection;
+  if (prot.level != "off" && prot.level != "standard") {
+    return "protection level must be off or standard";
+  }
+  if (prot.fonts.mode != "system" && prot.fonts.mode != "allowlist") {
+    return "protection fonts mode must be system or allowlist";
+  }
+  if (prot.fonts.mode == "system") {
+    if (!prot.fonts.families.empty()) {
+      return "protection fonts families must be empty when mode is system";
+    }
+  } else {
+    if (prot.fonts.families.empty() ||
+        prot.fonts.families.size() > kMaxFontAllowlistEntries) {
+      return "protection fonts families must have 1 to 128 entries";
+    }
+    std::set<std::string> seen_families;
+    for (const std::string& family : prot.fonts.families) {
+      if (family.empty() || family.size() > kMaxFontFamilyBytes) {
+        return "protection font family must be 1 to 100 bytes";
+      }
+      for (unsigned char c : family) {
+        if (c < 0x20 || c == 0x7F) {
+          return "protection font family must not contain control characters";
+        }
+      }
+      if (!seen_families.insert(family).second) {
+        return "protection fonts families must not repeat";
+      }
+    }
+  }
+  if (prot.webrtc != "default" && prot.webrtc != "public_interface_only" &&
+      prot.webrtc != "disable_non_proxied_udp") {
+    return "protection webrtc must be default, public_interface_only or "
+           "disable_non_proxied_udp";
+  }
   return CheckWebgl(persona.os, hints.architecture, persona.webgl);
 }
 
@@ -1071,6 +1133,19 @@ base::DictValue FingerprintPersonaToPrefValue(
                           .Set(kVendor, persona.webgl.vendor)
                           .Set(kRenderer, persona.webgl.renderer));
   }
+  if (!persona.protection.IsDefault()) {
+    base::ListValue families;
+    for (const std::string& family : persona.protection.fonts.families) {
+      families.Append(family);
+    }
+    value.Set(kProtection,
+              base::DictValue()
+                  .Set(kLevel, persona.protection.level)
+                  .Set(kFonts, base::DictValue()
+                                   .Set(kMode, persona.protection.fonts.mode)
+                                   .Set(kFamilies, std::move(families)))
+                  .Set(kWebrtc, persona.protection.webrtc));
+  }
   return value;
 }
 
@@ -1086,7 +1161,7 @@ StoredFingerprintPersona FingerprintPersonaFromPrefValue(
       !OnlyKeys(*dict, {kVersion, kSeed, kPreset, kOs, kPlatform, kBrowser,
                         kUserAgent, kClientHints, kLocale, kLanguages,
                         kTimezone, kHardwareConcurrency, kDeviceMemory,
-                        kScreen, kWebgl})) {
+                        kScreen, kWebgl, kProtection})) {
     return stored;
   }
   FingerprintPersona persona;
@@ -1158,6 +1233,31 @@ StoredFingerprintPersona FingerprintPersonaFromPrefValue(
         !ReadString(*webgl, kRenderer, &persona.webgl.renderer) ||
         persona.webgl.empty()) {
       return stored;
+    }
+  }
+
+  // Optional (absent in values stored before it existed, and when default).
+  if (const base::Value* prot_value = dict->Find(kProtection)) {
+    const base::DictValue* prot = prot_value->GetIfDict();
+    if (!prot || !OnlyKeys(*prot, {kLevel, kFonts, kWebrtc}) ||
+        !ReadString(*prot, kLevel, &persona.protection.level) ||
+        !ReadString(*prot, kWebrtc, &persona.protection.webrtc)) {
+      return stored;
+    }
+    const base::DictValue* fonts = prot->FindDict(kFonts);
+    if (!fonts || !OnlyKeys(*fonts, {kMode, kFamilies}) ||
+        !ReadString(*fonts, kMode, &persona.protection.fonts.mode)) {
+      return stored;
+    }
+    const base::ListValue* families = fonts->FindList(kFamilies);
+    if (!families) {
+      return stored;
+    }
+    for (const base::Value& family : *families) {
+      if (!family.is_string()) {
+        return stored;
+      }
+      persona.protection.fonts.families.push_back(family.GetString());
     }
   }
 
@@ -1242,6 +1342,17 @@ base::DictValue FingerprintPersonaToMcpValue(
                            .Set("vendor", persona.webgl.vendor)
                            .Set("renderer", persona.webgl.renderer));
   }
+  base::ListValue families;
+  for (const std::string& family : persona.protection.fonts.families) {
+    families.Append(family);
+  }
+  value.Set("protection",
+            base::DictValue()
+                .Set("level", persona.protection.level)
+                .Set("fonts", base::DictValue()
+                                  .Set("mode", persona.protection.fonts.mode)
+                                  .Set("families", std::move(families)))
+                .Set("webrtc", persona.protection.webrtc));
   return value;
 }
 
@@ -1255,7 +1366,8 @@ std::string ParseFingerprintPersonaInput(const base::Value& value,
   }
   std::string unknown = UnknownKey(
       *dict, {"preset", "browserVersion", "locale", "languages", "timezone",
-              "hardwareConcurrency", "deviceMemory", "screen", "webgl"});
+              "hardwareConcurrency", "deviceMemory", "screen", "webgl",
+              "protection"});
   if (!unknown.empty()) {
     return base::StrCat({"unknown field: ", ShowKey(unknown)});
   }
@@ -1276,6 +1388,9 @@ std::string ParseFingerprintPersonaInput(const base::Value& value,
       options.locale = locale->GetString();
     }
     persona = GenerateFingerprintPersona(preset->GetString(), seed, options);
+    if (current) {
+      persona.protection = current->protection;
+    }
   } else if (current) {
     persona = *current;
   } else {
@@ -1393,6 +1508,92 @@ std::string ParseFingerprintPersonaInput(const base::Value& value,
       }
       persona.webgl.vendor = *vendor;
       persona.webgl.renderer = *renderer;
+    }
+  }
+
+  // Align macOS architecture with the explicit/current WebGL GPU vendor on
+  // input (never on stored reads, so older Mac records don't become corrupt).
+  if (persona.os == kOsMacos && !persona.webgl.empty()) {
+    const std::string_view vendor =
+        InsideParentheses(persona.webgl.vendor, kWebglVendorPrefix);
+    if (vendor == kAppleGpuVendor) {
+      persona.client_hints.architecture = "arm";
+      if (dict->Find("preset")) {
+        if (!dict->Find("hardwareConcurrency") &&
+            persona.hardware_concurrency < kMinAppleSiliconCores) {
+          persona.hardware_concurrency = kMinAppleSiliconCores;
+        }
+        if (!dict->Find("deviceMemory") && persona.device_memory < 8) {
+          persona.device_memory = 8;
+        }
+      }
+    } else if (!vendor.empty()) {
+      persona.client_hints.architecture = "x86";
+    }
+  }
+
+  if (const base::Value* prot_value = dict->Find("protection")) {
+    if (prot_value->is_none()) {
+      persona.protection = FingerprintPersona::Protection();
+    } else {
+      const base::DictValue* prot = prot_value->GetIfDict();
+      if (!prot) {
+        return "protection must be an object (or null to reset)";
+      }
+      unknown = UnknownKey(*prot, {"level", "fonts", "webrtc"});
+      if (!unknown.empty()) {
+        return base::StrCat({"unknown protection field: ", ShowKey(unknown)});
+      }
+      if (const base::Value* level = prot->Find("level")) {
+        if (!level->is_string()) {
+          return "protection level must be a string";
+        }
+        persona.protection.level = level->GetString();
+      }
+      if (const base::Value* fonts_value = prot->Find("fonts")) {
+        if (fonts_value->is_none()) {
+          persona.protection.fonts = FingerprintPersona::Protection::Fonts();
+        } else {
+          const base::DictValue* fonts = fonts_value->GetIfDict();
+          if (!fonts) {
+            return "protection fonts must be an object (or null to reset)";
+          }
+          unknown = UnknownKey(*fonts, {"mode", "families"});
+          if (!unknown.empty()) {
+            return base::StrCat(
+                {"unknown protection fonts field: ", ShowKey(unknown)});
+          }
+          if (const base::Value* mode = fonts->Find("mode")) {
+            if (!mode->is_string()) {
+              return "protection fonts mode must be a string";
+            }
+            persona.protection.fonts.mode = mode->GetString();
+            if (persona.protection.fonts.mode == "system" &&
+                !fonts->Find("families")) {
+              persona.protection.fonts.families.clear();
+            }
+          }
+          if (const base::Value* families = fonts->Find("families")) {
+            const base::ListValue* list = families->GetIfList();
+            if (!list) {
+              return "protection fonts families must be a list of strings";
+            }
+            persona.protection.fonts.families.clear();
+            for (const base::Value& entry : *list) {
+              if (!entry.is_string()) {
+                return "protection fonts families must be a list of strings";
+              }
+              persona.protection.fonts.families.push_back(entry.GetString());
+            }
+          }
+        }
+      }
+      if (const base::Value* webrtc = prot->Find("webrtc")) {
+        if (!webrtc->is_string()) {
+          return "protection webrtc must be a string";
+        }
+        persona.protection.webrtc = webrtc->GetString();
+      }
     }
   }
 

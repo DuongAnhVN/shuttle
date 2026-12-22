@@ -94,6 +94,18 @@ class CORE_EXPORT TextMetrics final : public ScriptWrappable {
 
   const Font* GetFont() const { return font_; }
 
+  void ScaleForProtection(double scale) {
+    width_ *= scale;
+    actual_bounding_box_left_ *= scale;
+    actual_bounding_box_right_ *= scale;
+    font_bounding_box_ascent_ *= scale;
+    font_bounding_box_descent_ *= scale;
+    actual_bounding_box_ascent_ *= scale;
+    actual_bounding_box_descent_ *= scale;
+    em_height_ascent_ *= scale;
+    em_height_descent_ *= scale;
+  }
+
   void Trace(Visitor*) const override;
 
   struct RunWithOffset {

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
 #include "third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h"
 
 #include <memory>
@@ -570,6 +571,7 @@ ScriptPromise<Blob> OffscreenCanvas::convertToBlob(
   base::TimeTicks start_time = base::TimeTicks::Now();
   scoped_refptr<StaticBitmapImage> image_bitmap = context_->GetImage();
   if (image_bitmap) {
+    ApplyCanvasNoiseToSnapshot(GetExecutionContext(), &image_bitmap);
     auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<Blob>>(
         script_state, exception_state.GetContext());
     CanvasAsyncBlobCreator::ToBlobFunctionType function_type =

@@ -163,7 +163,8 @@ void ApplyAgentRendererPrefs(Profile* profile,
 
   // WebRTC: disable_non_proxied_udp (per-URL rules dropped) for a tab whose
   // agent has a proxy, and for EVERY tab (agent or not) of a profile with an
-  // explicit proxy of its own. Otherwise the profile's own setting stands.
+  // explicit proxy of its own. Otherwise the profile's own setting stands,
+  // unless the persona tightens it.
   std::string agent_id = AgentIdForWebContents(contents);
   bool agent_has_proxy = !agent_id.empty() && AgentHasProxy(profile, agent_id);
   if (ApplyProxiedWebRtcPolicy(profile->GetPrefs(), agent_has_proxy, prefs)) {
@@ -172,8 +173,23 @@ void ApplyAgentRendererPrefs(Profile* profile,
   if (agent_id.empty()) {
     return;
   }
-  prefs->webrtc_ip_handling_policy = blink::ToWebRTCIPHandlingPolicy(
+  const auto persona_policy = prefs->webrtc_ip_handling_policy;
+  const auto profile_policy = blink::ToWebRTCIPHandlingPolicy(
       profile->GetPrefs()->GetString(::prefs::kWebRTCIPHandlingPolicy));
+  if (persona_policy ==
+      blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp) {
+    prefs->webrtc_ip_handling_policy = persona_policy;
+    prefs->webrtc_ip_handling_urls.clear();
+  } else if (persona_policy ==
+                 blink::mojom::WebRtcIpHandlingPolicy::
+                     kDefaultPublicInterfaceOnly &&
+             profile_policy !=
+                 blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp) {
+    prefs->webrtc_ip_handling_policy = persona_policy;
+    prefs->webrtc_ip_handling_urls.clear();
+  } else {
+    prefs->webrtc_ip_handling_policy = profile_policy;
+  }
 }
 
 void ApplyProfileWebRtcPolicyToWorkerPrefs(Profile* profile,

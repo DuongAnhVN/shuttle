@@ -151,6 +151,9 @@ class MODULES_EXPORT ServiceWorkerGlobalScope final
   void NotifyWebSocketActivity() override;
 
   const blink::BlinkStorageKey& storage_key() const { return storage_key_; }
+  String TopLevelSiteForPersona() const override {
+    return storage_key_.GetTopLevelSite().Serialize();
+  }
 
   // Manages popup capability delegation from notification clicks.
   // See crbug.com/542314185 for architectural details.

@@ -523,6 +523,9 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   ukm::SourceId UkmSourceID() const override;
 
   const BlinkStorageKey& GetStorageKey() const { return storage_key_; }
+  String TopLevelSiteForPersona() const override {
+    return storage_key_.GetTopLevelSite().Serialize();
+  }
   void SetStorageKey(const BlinkStorageKey& storage_key);
 
   // Returns a token used to retrieve state associated with this LocalWindow in

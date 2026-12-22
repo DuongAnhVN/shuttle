@@ -33,6 +33,7 @@
 #include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/shuttle/agent_proxy.h"
+#include "chrome/browser/shuttle/persona_runtime.h"
 #include "chrome/browser/shuttle/browser_admin_auth.h"
 #include "chrome/browser/shuttle/fingerprint_persona.h"
 #include "chrome/browser/shuttle/profile_persona_service.h"
@@ -503,6 +504,12 @@ base::DictValue BuildCapabilities() {
   const bool supported = IsolatedProfilesBootstrapSafe();
   const bool enabled = supported && router && router->IsAvailable();
   const bool scoped_routing = enabled && router->scoped_routing_ready();
+  base::DictValue persona_features;
+  persona_features.Set("protection", base::ListValue().Append("standard"));
+  persona_features.Set("fonts", base::ListValue().Append("allowlist"));
+  persona_features.Set("webrtc", base::ListValue()
+                                       .Append("public_interface_only")
+                                       .Append("disable_non_proxied_udp"));
   return base::DictValue()
       .Set("capabilitiesVersion", 1)
       .Set("isolatedProfiles", base::DictValue()
@@ -511,7 +518,9 @@ base::DictValue BuildCapabilities() {
       .Set("scopedRouting", scoped_routing)
       .Set("profileScopeMetadata", "shuttle/profileId")
       .Set("bindingVersion", 1)
-      .Set("browserEpoch", ProcessBrowserEpoch());
+      .Set("browserEpoch", ProcessBrowserEpoch())
+      .Set("hostOs", HostPersonaOs())
+      .Set("personaFeatures", std::move(persona_features));
 }
 
 // --- Value types -----------------------------------------------------------------

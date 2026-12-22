@@ -364,6 +364,41 @@ struct BLINK_COMMON_EXPORT
     return data.webgpu_blocked;
   }
 
+  static uint64_t canvas_noise_token(const ::blink::RendererPreferences& data) {
+    return data.canvas_noise_token;
+  }
+
+  static uint64_t audio_noise_token(const ::blink::RendererPreferences& data) {
+    return data.audio_noise_token;
+  }
+
+  static uint64_t rects_noise_token(const ::blink::RendererPreferences& data) {
+    return data.rects_noise_token;
+  }
+
+  static bool webgl_limits_normalized(
+      const ::blink::RendererPreferences& data) {
+    return data.webgl_limits_normalized;
+  }
+
+  static bool speech_voices_hidden(const ::blink::RendererPreferences& data) {
+    return data.speech_voices_hidden;
+  }
+
+  static bool battery_status_fixed(const ::blink::RendererPreferences& data) {
+    return data.battery_status_fixed;
+  }
+
+  static bool font_allowlist_enabled(
+      const ::blink::RendererPreferences& data) {
+    return data.font_allowlist_enabled;
+  }
+
+  static const std::vector<std::string>& font_allowlist(
+      const ::blink::RendererPreferences& data) {
+    return data.font_allowlist;
+  }
+
   static bool Read(blink::mojom::RendererPreferencesDataView,
                    ::blink::RendererPreferences* out);
 };

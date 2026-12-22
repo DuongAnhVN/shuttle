@@ -158,11 +158,7 @@ void ApplyProfilePersonaToWorkerPrefs(Profile* profile,
   if (std::optional<FingerprintPersona> persona =
           service ? service->RunPersona() : std::nullopt) {
     ApplyPersonaToRendererPrefs(*persona, prefs);
-    // Workers never read these two (only Page does, as process-wide ICU
-    // defaults); a worker's process may not even be tied to a page, so they
-    // are not sent with a worker.
-    prefs->timezone_override.clear();
-    prefs->locale_override.clear();
+    EnforceProcessScopedIntl(prefs);
   }
 }
 

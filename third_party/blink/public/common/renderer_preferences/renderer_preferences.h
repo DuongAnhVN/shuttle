@@ -118,6 +118,15 @@ struct BLINK_COMMON_EXPORT RendererPreferences {
   std::string locale_override;
   // True: GPU.requestAdapter() resolves null (WebGPU blocked for the persona).
   bool webgpu_blocked{false};
+  // Shuttle: per-profile privacy protection controls (0/false = stock).
+  uint64_t canvas_noise_token{0};
+  uint64_t audio_noise_token{0};
+  uint64_t rects_noise_token{0};
+  bool webgl_limits_normalized{false};
+  bool speech_voices_hidden{false};
+  bool battery_status_fixed{false};
+  bool font_allowlist_enabled{false};
+  std::vector<std::string> font_allowlist;
 
   ui::KeyboardCode autofill_shortcut_key_code = ui::VKEY_UNKNOWN;
   int autofill_shortcut_modifiers = 0;

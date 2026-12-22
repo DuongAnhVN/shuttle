@@ -5,6 +5,7 @@
 #include "third_party/blink/renderer/core/css/media_values.h"
 
 #include "third_party/blink/public/common/css/scripting.h"
+#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/renderer/core/css/css_resolution_units.h"
 #include "third_party/blink/renderer/core/css/css_to_length_conversion_data.h"
 #include "third_party/blink/renderer/core/css/media_feature_overrides.h"
@@ -164,6 +165,16 @@ double MediaValues::CalculateDynamicViewportHeight(LocalFrame* frame) {
 
 int MediaValues::CalculateDeviceWidth(LocalFrame* frame) {
   DCHECK(frame && frame->View() && frame->GetSettings() && frame->GetPage());
+  const RendererPreferences& prefs =
+      frame->GetPage()->GetRendererPreferences();
+  if (prefs.screen_width_override > 0 && prefs.screen_height_override > 0) {
+    int device_width = prefs.screen_width_override;
+    if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+      device_width = static_cast<int>(
+          lroundf(device_width * CalculateDevicePixelRatio(frame)));
+    }
+    return device_width;
+  }
   const display::ScreenInfo& screen_info =
       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
   int device_width = screen_info.rect.width();
@@ -176,6 +187,16 @@ int MediaValues::CalculateDeviceWidth(LocalFrame* frame) {
 
 int MediaValues::CalculateDeviceHeight(LocalFrame* frame) {
   DCHECK(frame && frame->View() && frame->GetSettings() && frame->GetPage());
+  const RendererPreferences& prefs =
+      frame->GetPage()->GetRendererPreferences();
+  if (prefs.screen_width_override > 0 && prefs.screen_height_override > 0) {
+    int device_height = prefs.screen_height_override;
+    if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+      device_height = static_cast<int>(
+          lroundf(device_height * CalculateDevicePixelRatio(frame)));
+    }
+    return device_height;
+  }
   const display::ScreenInfo& screen_info =
       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
   int device_height = screen_info.rect.height();
@@ -193,6 +214,13 @@ bool MediaValues::CalculateStrictMode(LocalFrame* frame) {
 }
 
 float MediaValues::CalculateDevicePixelRatio(LocalFrame* frame) {
+  if (frame && frame->GetPage() &&
+      frame->GetPage()->GetRendererPreferences().device_pixel_ratio_override >
+          0) {
+    return frame->GetPage()
+        ->GetRendererPreferences()
+        .device_pixel_ratio_override;
+  }
   return frame->DevicePixelRatio();
 }
 
@@ -208,6 +236,11 @@ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
 int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
   DCHECK(frame);
   DCHECK(frame->GetPage());
+  const RendererPreferences& prefs =
+      frame->GetPage()->GetRendererPreferences();
+  if (prefs.screen_color_depth_override > 0) {
+    return prefs.screen_color_depth_override / 3;
+  }
   const display::ScreenInfo& screen_info =
       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
   if (screen_info.is_monochrome) {
@@ -219,6 +252,11 @@ int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
 int MediaValues::CalculateMonochromeBitsPerComponent(LocalFrame* frame) {
   DCHECK(frame);
   DCHECK(frame->GetPage());
+  const RendererPreferences& prefs =
+      frame->GetPage()->GetRendererPreferences();
+  if (prefs.screen_color_depth_override > 0) {
+    return 0;
+  }
   const display::ScreenInfo& screen_info =
       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
   if (!screen_info.is_monochrome) {

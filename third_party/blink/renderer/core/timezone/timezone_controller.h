@@ -93,6 +93,15 @@ class CORE_EXPORT TimeZoneController final
   // (nothing changes) for an unknown zone id.
   static bool SetPersonaTimeZone(const String& timezone_id);
 
+  // Shuttle: process-wide ref-counted persona time zone and locale across
+  // pages and shared/service workers. Each active scope registers its own
+  // (timezone, locale); the process keeps the persona override as long as at
+  // least one page or worker in the process carries it.
+  static void UpdatePersonaIntlScope(const void* scope_id,
+                                     const String& timezone_id,
+                                     const String& locale);
+  static void RemovePersonaIntlScope(const void* scope_id);
+
  private:
   TimeZoneController();
   static TimeZoneController& instance();

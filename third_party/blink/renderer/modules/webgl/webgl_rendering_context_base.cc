@@ -23,6 +23,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
 #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
 
 #include <inttypes.h>
@@ -1562,15 +1563,34 @@ void WebGLRenderingContextBase::InitializeNewContext() {
   max_array_texture_layers_ = 0;
   if (IsWebGL2()) {
     ContextGL()->GetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &max3d_texture_size_);
-    max3d_texture_level_ = WebGLTexture::ComputeLevelCount(
-        max3d_texture_size_, max3d_texture_size_, max3d_texture_size_);
     ContextGL()->GetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS,
                              &max_array_texture_layers_);
   }
-  max_cube_map_texture_level_ = WebGLTexture::ComputeLevelCount(
-      max_cube_map_texture_size_, max_cube_map_texture_size_, 1);
   max_renderbuffer_size_ = 0;
   ContextGL()->GetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_renderbuffer_size_);
+
+  if (const RendererPreferences* prefs =
+          PersonaRendererPreferences(Host()->GetTopExecutionContext());
+      prefs && prefs->webgl_limits_normalized) {
+    max_vertex_attribs_ = std::min<GLint>(max_vertex_attribs_, 16);
+    max_texture_size_ = std::min<GLint>(max_texture_size_, 8192);
+    max_cube_map_texture_size_ =
+        std::min<GLint>(max_cube_map_texture_size_, 8192);
+    max_renderbuffer_size_ = std::min<GLint>(max_renderbuffer_size_, 8192);
+    if (IsWebGL2()) {
+      max3d_texture_size_ = std::min<GLint>(max3d_texture_size_, 2048);
+      max_array_texture_layers_ =
+          std::min<GLint>(max_array_texture_layers_, 2048);
+    }
+  }
+  max_texture_level_ =
+      WebGLTexture::ComputeLevelCount(max_texture_size_, max_texture_size_, 1);
+  if (IsWebGL2()) {
+    max3d_texture_level_ = WebGLTexture::ComputeLevelCount(
+        max3d_texture_size_, max3d_texture_size_, max3d_texture_size_);
+  }
+  max_cube_map_texture_level_ = WebGLTexture::ComputeLevelCount(
+      max_cube_map_texture_size_, max_cube_map_texture_size_, 1);
 
   // These two values from EXT_draw_buffers are lazily queried.
   max_draw_buffers_ = 0;
@@ -3952,6 +3972,16 @@ bool WebGLRenderingContextBase::ExtensionSupportedAndAllowed(
     return false;
   if (disabled_extensions_.Contains(String(tracker->ExtensionName())))
     return false;
+  if (const RendererPreferences* prefs =
+          PersonaRendererPreferences(Host()->GetTopExecutionContext());
+      prefs && prefs->webgl_limits_normalized) {
+    const String name(tracker->ExtensionName());
+    if (name == "EXT_disjoint_timer_query" ||
+        name == "EXT_disjoint_timer_query_webgl2" ||
+        name == "WEBGL_debug_shaders") {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -5490,6 +5520,76 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
       return;
     }
     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
+    if (!framebuffer && format == GL_RGBA && type == GL_UNSIGNED_BYTE &&
+        width > 0 && height > 0) {
+      ExecutionContext* exec_ctx = Host()->GetTopExecutionContext();
+      if (EffectiveCanvasNoiseToken(exec_ctx)) {
+        const gfx::Size buf_size = GetDrawingBuffer()->Size();
+        const int buf_w = buf_size.width();
+        const int buf_h = buf_size.height();
+        if (buf_w > 0 && buf_h > 0 && x >= 0 && y >= 0 &&
+            x + width <= buf_w && y + height <= buf_h) {
+          const size_t full_bytes =
+              static_cast<size_t>(buf_w) * static_cast<size_t>(buf_h) * 4u;
+          Vector<uint8_t> full_buf(static_cast<wtf_size_t>(full_bytes));
+          if (x == 0 && y == 0 && width == buf_w && height == buf_h &&
+              pack_alignment_ <= 4) {
+            // Full canvas readback: copy into top-down order, noise, flip back.
+            const size_t row_bytes = static_cast<size_t>(buf_w) * 4u;
+            for (int row = 0; row < buf_h; ++row) {
+              const size_t src_off =
+                  static_cast<size_t>(buf_h - 1 - row) * row_bytes;
+              const size_t dst_off = static_cast<size_t>(row) * row_bytes;
+              UNSAFE_TODO(memcpy(full_buf.data() + dst_off, data + src_off,
+                                 row_bytes));
+            }
+            ApplyCanvasNoiseToPixels(exec_ctx, base::span(full_buf), buf_w,
+                                     buf_h);
+            for (int row = 0; row < buf_h; ++row) {
+              const size_t src_off = static_cast<size_t>(row) * row_bytes;
+              const size_t dst_off =
+                  static_cast<size_t>(buf_h - 1 - row) * row_bytes;
+              UNSAFE_TODO(memcpy(data + dst_off, full_buf.data() + src_off,
+                                 row_bytes));
+            }
+          } else {
+            // Sub-rect: noise the full buffer top-down so sub-rects match full
+            // canvas, then copy back respecting pack_alignment_.
+            ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, 4);
+            ContextGL()->ReadPixels(0, 0, buf_w, buf_h, GL_RGBA,
+                                    GL_UNSIGNED_BYTE, full_buf.data());
+            ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, pack_alignment_);
+            const size_t full_row_bytes = static_cast<size_t>(buf_w) * 4u;
+            for (int row = 0; row < buf_h / 2; ++row) {
+              uint8_t* top = UNSAFE_TODO(full_buf.data() +
+                                         static_cast<size_t>(row) * full_row_bytes);
+              uint8_t* bot = UNSAFE_TODO(
+                  full_buf.data() +
+                  static_cast<size_t>(buf_h - 1 - row) * full_row_bytes);
+              for (size_t b = 0; b < full_row_bytes; ++b) {
+                std::swap(UNSAFE_TODO(top[b]), UNSAFE_TODO(bot[b]));
+              }
+            }
+            ApplyCanvasNoiseToPixels(exec_ctx, base::span(full_buf), buf_w,
+                                     buf_h);
+            const size_t dst_unaligned = static_cast<size_t>(width) * 4u;
+            const size_t dst_stride =
+                ((dst_unaligned + pack_alignment_ - 1) / pack_alignment_) *
+                pack_alignment_;
+            for (int row = 0; row < height; ++row) {
+              const int gl_y = y + row;
+              const int top_y = buf_h - 1 - gl_y;
+              const size_t src_off =
+                  static_cast<size_t>(top_y) * full_row_bytes +
+                  static_cast<size_t>(x) * 4u;
+              const size_t dst_off = static_cast<size_t>(row) * dst_stride;
+              UNSAFE_TODO(memcpy(data + dst_off, full_buf.data() + src_off,
+                                 dst_unaligned));
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -8085,6 +8185,38 @@ ScriptValue WebGLRenderingContextBase::GetIntParameter(
   GLint value = 0;
   if (!isContextLost()) {
     ContextGL()->GetIntegerv(pname, &value);
+    if (const RendererPreferences* prefs =
+            PersonaRendererPreferences(ExecutionContext::From(script_state));
+        prefs && prefs->webgl_limits_normalized) {
+      switch (pname) {
+        case GL_MAX_TEXTURE_SIZE:
+        case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
+        case GL_MAX_RENDERBUFFER_SIZE:
+          value = std::min<GLint>(value, 8192);
+          break;
+        case GL_MAX_3D_TEXTURE_SIZE:
+        case GL_MAX_ARRAY_TEXTURE_LAYERS:
+          value = std::min<GLint>(value, 2048);
+          break;
+        case GL_MAX_VERTEX_ATTRIBS:
+        case GL_MAX_TEXTURE_IMAGE_UNITS:
+        case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
+          value = std::min<GLint>(value, 16);
+          break;
+        case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
+          value = std::min<GLint>(value, 32);
+          break;
+        case GL_MAX_VARYING_VECTORS:
+          value = std::min<GLint>(value, 15);
+          break;
+        case GL_MAX_VERTEX_UNIFORM_VECTORS:
+        case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
+          value = std::min<GLint>(value, 256);
+          break;
+        default:
+          break;
+      }
+    }
     switch (pname) {
       case GL_IMPLEMENTATION_COLOR_READ_FORMAT:
       case GL_IMPLEMENTATION_COLOR_READ_TYPE:
@@ -8152,6 +8284,12 @@ ScriptValue WebGLRenderingContextBase::GetWebGLIntArrayParameter(
   unsigned length = 0;
   switch (pname) {
     case GL_MAX_VIEWPORT_DIMS:
+      if (const RendererPreferences* prefs = PersonaRendererPreferences(
+              ExecutionContext::From(script_state));
+          prefs && prefs->webgl_limits_normalized) {
+        value[0] = std::min<GLint>(value[0], 8192);
+        value[1] = std::min<GLint>(value[1], 8192);
+      }
       length = 2;
       break;
     case GL_SCISSOR_BOX:

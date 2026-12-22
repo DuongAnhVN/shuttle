@@ -25,6 +25,9 @@
 
 #include "third_party/blink/renderer/modules/speech/speech_synthesis.h"
 
+#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
+
 #include <tuple>
 
 #include "build/build_config.h"
@@ -85,6 +88,12 @@ SpeechSynthesis::SpeechSynthesis(LocalDOMWindow& window)
 void SpeechSynthesis::OnSetVoiceList(
     Vector<mojom::blink::SpeechSynthesisVoicePtr> mojom_voices) {
   voice_list_.clear();
+  if (const RendererPreferences* prefs =
+          PersonaPreferencesForContext(GetSupplementable());
+      prefs && prefs->speech_voices_hidden) {
+    VoicesDidChange();
+    return;
+  }
   for (auto& mojom_voice : mojom_voices) {
     voice_list_.push_back(
         MakeGarbageCollected<SpeechSynthesisVoice>(std::move(mojom_voice)));
@@ -93,6 +102,12 @@ void SpeechSynthesis::OnSetVoiceList(
 }
 
 const HeapVector<Member<SpeechSynthesisVoice>>& SpeechSynthesis::getVoices() {
+  if (const RendererPreferences* prefs =
+          PersonaPreferencesForContext(GetSupplementable());
+      prefs && prefs->speech_voices_hidden) {
+    voice_list_.clear();
+    return voice_list_;
+  }
   // Kick off initialization here to ensure voice list gets populated.
   std::ignore = TryEnsureMojomSynthesis();
   return voice_list_;

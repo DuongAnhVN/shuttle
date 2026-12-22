@@ -4,7 +4,9 @@
 
 #include "third_party/blink/renderer/modules/battery/battery_manager.h"
 
+#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
 #include "third_party/blink/renderer/core/dom/dom_exception.h"
 #include "third_party/blink/renderer/core/dom/events/event.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
@@ -68,7 +70,13 @@ ScriptPromise<BatteryManager> BatteryManager::StartRequest(
         ExecutionContext::From(script_state));
 
     // If the context is in a stopped state already, do not start updating.
-    if (!GetExecutionContext() || GetExecutionContext()->IsContextDestroyed()) {
+    const RendererPreferences* prefs =
+        PersonaPreferencesForContext(GetExecutionContext());
+    if (prefs && prefs->battery_status_fixed) {
+      battery_status_ = BatteryStatus();
+      battery_property_->Resolve(this);
+    } else if (!GetExecutionContext() ||
+               GetExecutionContext()->IsContextDestroyed()) {
       battery_property_->Resolve(this);
     } else {
       has_event_listener_ = true;
@@ -80,23 +88,52 @@ ScriptPromise<BatteryManager> BatteryManager::StartRequest(
 }
 
 bool BatteryManager::charging() {
+  const RendererPreferences* prefs =
+      PersonaPreferencesForContext(GetExecutionContext());
+  if (prefs && prefs->battery_status_fixed) {
+    return true;
+  }
   return battery_status_.Charging();
 }
 
 double BatteryManager::chargingTime() {
+  const RendererPreferences* prefs =
+      PersonaPreferencesForContext(GetExecutionContext());
+  if (prefs && prefs->battery_status_fixed) {
+    return 0.0;
+  }
   return battery_status_.charging_time().InSecondsF();
 }
 
 double BatteryManager::dischargingTime() {
+  const RendererPreferences* prefs =
+      PersonaPreferencesForContext(GetExecutionContext());
+  if (prefs && prefs->battery_status_fixed) {
+    return std::numeric_limits<double>::infinity();
+  }
   return battery_status_.discharging_time().InSecondsF();
 }
 
 double BatteryManager::level() {
+  const RendererPreferences* prefs =
+      PersonaPreferencesForContext(GetExecutionContext());
+  if (prefs && prefs->battery_status_fixed) {
+    return 1.0;
+  }
   return battery_status_.Level();
 }
 
 void BatteryManager::DidUpdateData() {
   DCHECK(battery_property_);
+
+  const RendererPreferences* prefs =
+      PersonaPreferencesForContext(GetExecutionContext());
+  if (prefs && prefs->battery_status_fixed) {
+    if (battery_property_->GetState() == BatteryProperty::kPending) {
+      battery_property_->Resolve(this);
+    }
+    return;
+  }
 
   BatteryStatus old_status = battery_status_;
   battery_status_ = *battery_dispatcher_->LatestData();

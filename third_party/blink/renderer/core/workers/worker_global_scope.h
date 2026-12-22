@@ -298,6 +298,7 @@ class CORE_EXPORT WorkerGlobalScope
   const SecurityOrigin* top_level_frame_security_origin() const {
     return top_level_frame_security_origin_.get();
   }
+  String TopLevelSiteForPersona() const override;
 
  protected:
   WorkerGlobalScope(std::unique_ptr<GlobalScopeCreationParams>,

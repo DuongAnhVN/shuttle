@@ -77,7 +77,10 @@
 #include "third_party/blink/renderer/core/url/dom_origin.h"
 #include "third_party/blink/renderer/core/workers/custom_event_message.h"
 #include "third_party/blink/renderer/core/workers/global_scope_creation_params.h"
+#include "third_party/blink/renderer/core/timezone/timezone_controller.h"
 #include "third_party/blink/renderer/core/workers/installed_scripts_manager.h"
+#include "third_party/blink/renderer/platform/fonts/font_cache.h"
+#include "third_party/blink/renderer/platform/network/blink_schemeful_site.h"
 #include "third_party/blink/renderer/core/workers/worker_classic_script_loader.h"
 #include "third_party/blink/renderer/core/workers/worker_location.h"
 #include "third_party/blink/renderer/core/workers/worker_navigator.h"
@@ -181,8 +184,18 @@ DOMOrigin* WorkerGlobalScope::GetDOMOrigin(LocalDOMWindow*) const {
   return DOMOrigin::Create(GetSecurityOrigin());
 }
 
+String WorkerGlobalScope::TopLevelSiteForPersona() const {
+  const SecurityOrigin* origin = top_level_frame_security_origin()
+                                     ? top_level_frame_security_origin()
+                                     : GetSecurityOrigin();
+  return origin ? BlinkSchemefulSite(*origin).Serialize() : String();
+}
+
 WorkerGlobalScope::~WorkerGlobalScope() {
   DCHECK(!ScriptController());
+  if (IsSharedWorkerGlobalScope() || IsServiceWorkerGlobalScope()) {
+    TimeZoneController::RemovePersonaIntlScope(this);
+  }
   InstanceCounters::DecrementCounter(
       InstanceCounters::kWorkerGlobalScopeCounter);
 }
@@ -247,6 +260,9 @@ scheduler::WorkerScheduler* WorkerGlobalScope::GetScheduler() {
 
 void WorkerGlobalScope::Dispose() {
   DCHECK(IsContextThread());
+  if (IsSharedWorkerGlobalScope() || IsServiceWorkerGlobalScope()) {
+    TimeZoneController::RemovePersonaIntlScope(this);
+  }
   if (animation_frame_timing_monitor_) {
     CHECK(RuntimeEnabledFeatures::LongAnimationFrameWorkerEnabled());
     animation_frame_timing_monitor_->Shutdown();
@@ -1037,6 +1053,17 @@ void WorkerGlobalScope::RemoveURLFromMemoryCache(const KURL& url) {
 NOINLINE void WorkerGlobalScope::InitializeURL(const KURL& url) {
   CHECK(url_.IsNull());
   DCHECK(url.IsValid());
+  if (IsSharedWorkerGlobalScope() || IsServiceWorkerGlobalScope()) {
+    const RendererPreferences& prefs = GetRendererPreferences();
+    if (!prefs.timezone_override.empty() || !prefs.locale_override.empty()) {
+      TimeZoneController::UpdatePersonaIntlScope(
+          this, String::FromUtf8(prefs.timezone_override),
+          String::FromUtf8(prefs.locale_override));
+    }
+    if (prefs.font_allowlist_enabled) {
+      FontCache::SetPersonaFontAllowlist(true, prefs.font_allowlist);
+    }
+  }
   if (GetSecurityOrigin()->IsOpaque()) {
     DCHECK(SecurityOrigin::Create(url)->IsOpaque());
   } else if (GetSecurityOrigin()->IsLocal()) {

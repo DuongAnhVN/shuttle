@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <string_view>
 #include <utility>
 
@@ -15,6 +16,9 @@
 #include "chrome/browser/defaults.h"
 #include "chrome/browser/sessions/session_service_base.h"
 #include "chrome/browser/sessions/session_service_lookup.h"
+#include "chrome/browser/shuttle/fingerprint_persona.h"
+#include "chrome/browser/shuttle/profile_persona_service.h"
+#include "chrome/browser/shuttle/profile_persona_service_factory.h"
 #include "chrome/browser/ui/browser_init_state.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
@@ -166,6 +170,25 @@ void GetSavedWindowBoundsAndShowState(BrowserWindowInterface* browser,
 
   internal::UpdateWindowBoundsAndShowStateFromCommandLine(parsed_command_line,
                                                           bounds, show_state);
+
+  if (Profile* profile = browser->GetProfile()) {
+    if (shuttle::ProfilePersonaService* service =
+            shuttle::ProfilePersonaServiceFactory::GetForProfileIfExists(
+                profile)) {
+      if (std::optional<shuttle::FingerprintPersona> persona =
+              service->RunPersona()) {
+        if (persona->screen.width > 0 && persona->screen.height > 0) {
+          bounds->set_width(std::min(bounds->width(), persona->screen.width));
+          bounds->set_height(
+              std::min(bounds->height(), persona->screen.height));
+          if (*show_state == ui::mojom::WindowShowState::kMaximized ||
+              *show_state == ui::mojom::WindowShowState::kFullscreen) {
+            *show_state = ui::mojom::WindowShowState::kNormal;
+          }
+        }
+      }
+    }
+  }
 }
 
 namespace internal {

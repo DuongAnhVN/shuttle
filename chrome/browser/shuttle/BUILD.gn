@@ -170,6 +170,7 @@ source_set("agent_persona") {
     "//components/keyed_service/content",
     "//components/pref_registry",
     "//components/prefs",
+    "//crypto",
     "//net",
     "//services/network/public/mojom",
     "//third_party/icu",

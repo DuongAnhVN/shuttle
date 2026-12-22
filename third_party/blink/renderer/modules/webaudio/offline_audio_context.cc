@@ -23,6 +23,7 @@
  * DAMAGE.
  */
 
+#include "third_party/blink/renderer/modules/webaudio/audio_readback_protection.h"
 #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
 
 #include <optional>
@@ -651,6 +652,8 @@ void OfflineAudioContext::FireCompletionEvent(AudioBuffer* rendered_buffer) {
     if (!rendered_buffer) {
       return;
     }
+
+    ApplyAudioNoiseToBuffer(GetExecutionContext(), rendered_buffer);
 
     // Call the offline rendering completion event listener.
     DispatchEvent(*OfflineAudioCompletionEvent::Create(rendered_buffer));

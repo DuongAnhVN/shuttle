@@ -273,4 +273,15 @@ struct RendererPreferences {
   // contradict it). Nothing about the adapter is ever fabricated. false =
   // stock behavior (the host adapter is exposed).
   bool webgpu_blocked = false;
+
+  // Shuttle: per-profile privacy protection controls. Non-zero noise tokens
+  // enable deterministic per-profile/per-site noise; 0 means stock behavior.
+  uint64 canvas_noise_token = 0;
+  uint64 audio_noise_token = 0;
+  uint64 rects_noise_token = 0;
+  bool webgl_limits_normalized = false;
+  bool speech_voices_hidden = false;
+  bool battery_status_fixed = false;
+  bool font_allowlist_enabled = false;
+  array<string> font_allowlist;
 };

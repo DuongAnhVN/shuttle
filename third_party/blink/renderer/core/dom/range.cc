@@ -23,6 +23,7 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#include "third_party/blink/renderer/core/dom/geometry_protection.h"
 #include "third_party/blink/renderer/core/dom/range.h"
 
 #include "base/check.h"
@@ -1667,6 +1668,7 @@ DOMRectList* Range::getClientRects() const {
 
   Vector<gfx::QuadF> quads;
   GetBorderAndTextQuads(quads);
+  ApplyGeometryNoiseToQuads(owner_document_->GetExecutionContext(), &quads);
 
   return MakeGarbageCollected<DOMRectList>(quads);
 }
@@ -1675,7 +1677,9 @@ DOMRect* Range::getBoundingClientRect() const {
   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
   // impact is understood.
   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
-  return DOMRect::FromRectF(BoundingRect());
+  gfx::RectF rect = BoundingRect();
+  ApplyGeometryNoiseToRect(owner_document_->GetExecutionContext(), &rect);
+  return DOMRect::FromRectF(rect);
 }
 
 // TODO(editing-dev): We should make

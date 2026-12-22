@@ -495,6 +495,9 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
     canvas_noise_token_ = token;
   }
 
+  // Shuttle: serialized top-level site for per-site privacy noise derivation.
+  virtual String TopLevelSiteForPersona() const { return String(); }
+
   // Returns the policy state for network-efficiency-guardrails in this
   // document.
   virtual std::optional<mojom::blink::PolicyDisposition>

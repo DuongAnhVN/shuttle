@@ -48,6 +48,9 @@
 #include "chrome/browser/extensions/extension_util.h"
 #include "chrome/browser/headless/headless_mode_util.h"
 #include "chrome/browser/platform_util.h"
+#include "chrome/browser/shuttle/fingerprint_persona.h"
+#include "chrome/browser/shuttle/profile_persona_service.h"
+#include "chrome/browser/shuttle/profile_persona_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_manager.h"
@@ -1394,6 +1397,23 @@ void BrowserView::SetBounds(const gfx::Rect& bounds) {
     return;
   }
 
+  gfx::Rect clamped_bounds = bounds;
+  if (Profile* profile = browser_->GetProfile()) {
+    if (shuttle::ProfilePersonaService* service =
+            shuttle::ProfilePersonaServiceFactory::GetForProfileIfExists(
+                profile)) {
+      if (std::optional<shuttle::FingerprintPersona> persona =
+              service->RunPersona()) {
+        if (persona->screen.width > 0 && persona->screen.height > 0) {
+          clamped_bounds.set_width(
+              std::min(clamped_bounds.width(), persona->screen.width));
+          clamped_bounds.set_height(
+              std::min(clamped_bounds.height(), persona->screen.height));
+        }
+      }
+    }
+  }
+
   auto weak_ptr = weak_ptr_factory_.GetWeakPtr();
   exclusive_access_context_->ExitFullscreen();
   if (!weak_ptr) {
@@ -1403,9 +1423,9 @@ void BrowserView::SetBounds(const gfx::Rect& bounds) {
   // If the BrowserFrameView has been created, give it a chance to handle the
   // BrowserWidget's bounds change.
   if (auto* const frame_view = GetFrameView()) {
-    frame_view->SetFrameBounds(bounds);
+    frame_view->SetFrameBounds(clamped_bounds);
   } else {
-    browser_widget_->SetBounds(bounds);
+    browser_widget_->SetBounds(clamped_bounds);
   }
 }
 

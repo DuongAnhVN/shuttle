@@ -79,6 +79,41 @@ struct FingerprintPersona {
     bool operator==(const WebGL&) const = default;
   };
 
+  struct Protection {
+    struct Fonts {
+      Fonts();
+      Fonts(const Fonts&);
+      Fonts& operator=(const Fonts&);
+      Fonts(Fonts&&);
+      Fonts& operator=(Fonts&&);
+      ~Fonts();
+
+      // "system" (default) or "allowlist".
+      std::string mode = "system";
+      std::vector<std::string> families;
+      bool operator==(const Fonts&) const = default;
+    };
+
+    Protection();
+    Protection(const Protection&);
+    Protection& operator=(const Protection&);
+    Protection(Protection&&);
+    Protection& operator=(Protection&&);
+    ~Protection();
+
+    // "off" (default) or "standard".
+    std::string level = "off";
+    Fonts fonts;
+    // "default", "public_interface_only", or "disable_non_proxied_udp".
+    std::string webrtc = "default";
+
+    bool IsDefault() const {
+      return level == "off" && fonts.mode == "system" &&
+             fonts.families.empty() && webrtc == "default";
+    }
+    bool operator==(const Protection&) const = default;
+  };
+
   FingerprintPersona();
   FingerprintPersona(const FingerprintPersona&);
   FingerprintPersona& operator=(const FingerprintPersona&);
@@ -120,6 +155,8 @@ struct FingerprintPersona {
   // Empty unless set explicitly with `webgl` (or generated on request with
   // FingerprintGenerationOptions::webgl; MCP presets never set it).
   WebGL webgl;
+  // Privacy protection settings (defaults to off / system fonts / default).
+  Protection protection;
 };
 
 inline constexpr int kFingerprintPersonaVersion = 1;

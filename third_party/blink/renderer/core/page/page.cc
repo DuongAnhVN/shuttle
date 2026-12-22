@@ -19,6 +19,7 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#include "third_party/blink/renderer/platform/fonts/font_cache.h"
 #include "third_party/blink/renderer/core/page/page.h"
 
 #include "base/check.h"
@@ -759,47 +760,28 @@ void Page::SetRendererPreferences(const RendererPreferences& prefs) {
   const bool persona_intl_changed =
       renderer_preferences_.timezone_override != prefs.timezone_override ||
       renderer_preferences_.locale_override != prefs.locale_override;
+  const bool font_allowlist_changed =
+      renderer_preferences_.font_allowlist_enabled !=
+          prefs.font_allowlist_enabled ||
+      renderer_preferences_.font_allowlist != prefs.font_allowlist;
   renderer_preferences_ = prefs;
   if (persona_intl_changed) {
     ApplyPersonaIntlOverrides(/*page_is_going_away=*/false);
   }
+  if (font_allowlist_changed) {
+    FontCache::SetPersonaFontAllowlist(prefs.font_allowlist_enabled,
+                                       prefs.font_allowlist);
+  }
 }
 
 void Page::ApplyPersonaIntlOverrides(bool page_is_going_away) {
-  // Shuttle: the persona time zone and locale become the renderer process' ICU
-  // defaults. That is PROCESS-global (no per-page isolation here); the
-  // embedder only sends these fields to processes that serve one profile (see
-  // renderer_preferences.mojom). A page without a value does not undo
-  // the one a sibling page of the process still carries (a persona change
-  // reaches the pages one after the other); the last page to lose it clears it.
-  // A page that is being destroyed (already erased from OrdinaryPages()) no
-  // longer contributes its own values, so destroying the last page that
-  // carried a persona value restores the embedder/host default instead of
-  // leaving it in the process-global ICU state. Only pages of this renderer
-  // process are consulted, so another profile's persona (a different process)
-  // is never touched, and a sibling page that still carries a value keeps it.
-  String timezone;
-  String locale;
-  if (!page_is_going_away) {
-    timezone = String::FromUtf8(renderer_preferences_.timezone_override);
-    locale = String::FromUtf8(renderer_preferences_.locale_override);
+  if (page_is_going_away) {
+    TimeZoneController::RemovePersonaIntlScope(this);
+    return;
   }
-  if (timezone.empty() || locale.empty()) {
-    for (const Page* other : OrdinaryPages()) {
-      if (other == this) {
-        continue;
-      }
-      const RendererPreferences& other_prefs = other->GetRendererPreferences();
-      if (timezone.empty() && !other_prefs.timezone_override.empty()) {
-        timezone = String::FromUtf8(other_prefs.timezone_override);
-      }
-      if (locale.empty() && !other_prefs.locale_override.empty()) {
-        locale = String::FromUtf8(other_prefs.locale_override);
-      }
-    }
-  }
-  TimeZoneController::SetPersonaTimeZone(timezone);
-  LocaleController::instance().SetPersonaLocale(locale);
+  TimeZoneController::UpdatePersonaIntlScope(
+      this, String::FromUtf8(renderer_preferences_.timezone_override),
+      String::FromUtf8(renderer_preferences_.locale_override));
 }
 
 void Page::SetUserAgentPageScaleConstraints(

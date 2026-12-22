@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 blink_core_sources_canvas_interventions = [
+  "canvas_readback_protection.cc",
+  "canvas_readback_protection.h",
   "noise_hash.cc",
   "noise_hash.h",
   "noise_helper.cc",

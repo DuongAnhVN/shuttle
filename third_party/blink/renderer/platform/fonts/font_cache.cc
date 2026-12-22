@@ -174,10 +174,80 @@ void FontCache::AcceptLanguagesChanged(const String& accept_languages) {
   LayoutLocale::AcceptLanguagesChanged(accept_languages);
 }
 
+namespace {
+
+base::Lock& PersonaFontLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+bool& PersonaFontAllowlistEnabledState() {
+  static bool enabled = false;
+  return enabled;
+}
+
+HashSet<String>& PersonaFontAllowlistSet() {
+  static base::NoDestructor<HashSet<String>> families;
+  return *families;
+}
+
+bool IsGenericFamilyName(const String& lower_family) {
+  return lower_family.empty() || lower_family == "sans-serif" ||
+         lower_family == "serif" || lower_family == "monospace" ||
+         lower_family == "cursive" || lower_family == "fantasy" ||
+         lower_family == "system-ui" || lower_family == "ui-serif" ||
+         lower_family == "ui-sans-serif" || lower_family == "ui-monospace" ||
+         lower_family == "ui-rounded" || lower_family == "math" ||
+         lower_family == "emoji" || lower_family == "fangsong" ||
+         lower_family == "-webkit-standard" || lower_family == "-webkit-body";
+}
+
+}  // namespace
+
+// static
+void FontCache::SetPersonaFontAllowlist(
+    bool enabled,
+    const std::vector<std::string>& families) {
+  base::AutoLock locker(PersonaFontLock());
+  PersonaFontAllowlistEnabledState() = enabled;
+  HashSet<String>& set = PersonaFontAllowlistSet();
+  set.clear();
+  if (enabled) {
+    for (const std::string& family : families) {
+      String lower = String::FromUTF8(family).LowerASCII();
+      if (!lower.empty()) {
+        set.insert(lower);
+      }
+    }
+  }
+}
+
+// static
+bool FontCache::IsPersonaFontAllowlistEnabled() {
+  base::AutoLock locker(PersonaFontLock());
+  return PersonaFontAllowlistEnabledState();
+}
+
+// static
+bool FontCache::IsFontFamilyAllowedByPersona(const AtomicString& family) {
+  base::AutoLock locker(PersonaFontLock());
+  if (!PersonaFontAllowlistEnabledState()) {
+    return true;
+  }
+  String lower = family.GetString().LowerASCII();
+  if (IsGenericFamilyName(lower)) {
+    return true;
+  }
+  return PersonaFontAllowlistSet().Contains(lower);
+}
+
 const SimpleFontData* FontCache::GetFontData(
     const FontDescription& font_description,
     const AtomicString& family,
     AlternateFontName altername_font_name) {
+  if (!IsFontFamilyAllowedByPersona(family)) {
+    return nullptr;
+  }
   if (const FontPlatformData* platform_data = GetFontPlatformData(
           font_description,
           FontFaceCreationParams(
@@ -199,6 +269,9 @@ const SimpleFontData* FontCache::FontDataFromFontPlatformData(
 bool FontCache::IsPlatformFamilyMatchAvailable(
     const FontDescription& font_description,
     const AtomicString& family) {
+  if (!IsFontFamilyAllowedByPersona(family)) {
+    return false;
+  }
   return GetFontPlatformData(
       font_description,
       FontFaceCreationParams(AdjustFamilyNameToAvoidUnsupportedFonts(family)),
@@ -211,6 +284,21 @@ bool FontCache::IsPlatformFontUniqueNameMatchAvailable(
   // Return early to avoid attempting fallback.
   if (unique_font_name.empty()) {
     return false;
+  }
+  if (IsPersonaFontAllowlistEnabled()) {
+    base::AutoLock locker(PersonaFontLock());
+    String lower_unique = unique_font_name.GetString().LowerASCII();
+    bool matched = false;
+    for (const String& allowed : PersonaFontAllowlistSet()) {
+      if (lower_unique == allowed || lower_unique.StartsWith(allowed + " ") ||
+          lower_unique.StartsWith(allowed + "-")) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return false;
+    }
   }
 
   return GetFontPlatformData(font_description,

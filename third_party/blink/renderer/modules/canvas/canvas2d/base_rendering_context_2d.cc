@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
+#include "third_party/blink/renderer/core/dom/geometry_protection.h"
 #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
 
 #include <inttypes.h>
@@ -889,6 +891,9 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
   }
 
   scoped_refptr<StaticBitmapImage> snapshot = GetImage();
+  if (snapshot) {
+    ApplyCanvasNoiseToSnapshot(GetTopExecutionContext(), &snapshot);
+  }
 
   // Determine if the array should be zero initialized, or if it will be
   // completely overwritten.
@@ -1635,9 +1640,14 @@ TextMetrics* BaseRenderingContext2D::measureText(const String& text) {
   TextDirection direction =
       ToTextDirection(state.GetDirection(), host, computed_style);
 
-  return MakeGarbageCollected<TextMetrics>(
+  TextMetrics* metrics = MakeGarbageCollected<TextMetrics>(
       font, direction, state.GetTextBaseline(), state.GetTextAlign(), text,
       host->GetPlainTextPainter());
+  const double scale = GeometryScaleFactorForContext(GetTopExecutionContext());
+  if (scale != 1.0) {
+    metrics->ScaleForProtection(scale);
+  }
+  return metrics;
 }
 
 String BaseRenderingContext2D::lang() const {

@@ -18,6 +18,7 @@
 #include "third_party/blink/renderer/core/frame/frame.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/inspector/locale_controller.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/workers/worker_backing_thread.h"
 #include "third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h"
@@ -249,6 +250,99 @@ bool TimeZoneController::SetIcuTimeZoneAndNotifyV8(const String& timezone_id) {
   return true;
 }
 
+namespace {
+
+struct PersonaIntlEntry {
+  const void* scope_id;
+  String timezone;
+  String locale;
+};
+
+base::Lock& PersonaIntlScopeLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+base::Lock& PersonaIntlApplyLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+std::vector<PersonaIntlEntry>& PersonaIntlScopes() {
+  static base::NoDestructor<std::vector<PersonaIntlEntry>> scopes;
+  return *scopes;
+}
+
+void RecomputePersonaIntlLocked(String* out_timezone, String* out_locale) {
+  PersonaIntlScopeLock().AssertAcquired();
+  for (const PersonaIntlEntry& entry : PersonaIntlScopes()) {
+    if (out_timezone->empty() && !entry.timezone.empty()) {
+      *out_timezone = entry.timezone;
+    }
+    if (out_locale->empty() && !entry.locale.empty()) {
+      *out_locale = entry.locale;
+    }
+  }
+}
+
+void ApplyRecomputedPersonaIntl(const String& timezone, const String& locale) {
+  base::AutoLock apply_locker(PersonaIntlApplyLock());
+  TimeZoneController::SetPersonaTimeZone(timezone);
+  LocaleController::instance().SetPersonaLocale(locale);
+}
+
+}  // namespace
+
+// static
+void TimeZoneController::UpdatePersonaIntlScope(const void* scope_id,
+                                                const String& timezone_id,
+                                                const String& locale) {
+  if (timezone_id.empty() && locale.empty()) {
+    RemovePersonaIntlScope(scope_id);
+    return;
+  }
+  String effective_timezone;
+  String effective_locale;
+  {
+    base::AutoLock locker(PersonaIntlScopeLock());
+    auto& scopes = PersonaIntlScopes();
+    bool updated = false;
+    for (PersonaIntlEntry& entry : scopes) {
+      if (entry.scope_id == scope_id) {
+        entry.timezone = timezone_id;
+        entry.locale = locale;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      scopes.push_back({scope_id, timezone_id, locale});
+    }
+    RecomputePersonaIntlLocked(&effective_timezone, &effective_locale);
+  }
+  ApplyRecomputedPersonaIntl(effective_timezone, effective_locale);
+}
+
+// static
+void TimeZoneController::RemovePersonaIntlScope(const void* scope_id) {
+  String effective_timezone;
+  String effective_locale;
+  {
+    base::AutoLock locker(PersonaIntlScopeLock());
+    auto& scopes = PersonaIntlScopes();
+    auto it = std::ranges::find_if(
+        scopes, [scope_id](const PersonaIntlEntry& entry) {
+          return entry.scope_id == scope_id;
+        });
+    if (it == scopes.end()) {
+      return;
+    }
+    scopes.erase(it);
+    RecomputePersonaIntlLocked(&effective_timezone, &effective_locale);
+  }
+  ApplyRecomputedPersonaIntl(effective_timezone, effective_locale);
+}
+
 void TimeZoneController::OnTimeZoneChange(const String& timezone_id) {
   DCHECK(IsMainThread());
 
@@ -296,6 +390,99 @@ bool TimeZoneController::SetPersonaTimeZone(const String& timezone_id) {
     SetIcuTimeZoneAndNotifyV8(new_base);
   }
   return true;
+}
+
+namespace {
+
+struct PersonaIntlEntry {
+  const void* scope_id;
+  String timezone;
+  String locale;
+};
+
+base::Lock& PersonaIntlScopeLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+base::Lock& PersonaIntlApplyLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+std::vector<PersonaIntlEntry>& PersonaIntlScopes() {
+  static base::NoDestructor<std::vector<PersonaIntlEntry>> scopes;
+  return *scopes;
+}
+
+void RecomputePersonaIntlLocked(String* out_timezone, String* out_locale) {
+  PersonaIntlScopeLock().AssertAcquired();
+  for (const PersonaIntlEntry& entry : PersonaIntlScopes()) {
+    if (out_timezone->empty() && !entry.timezone.empty()) {
+      *out_timezone = entry.timezone;
+    }
+    if (out_locale->empty() && !entry.locale.empty()) {
+      *out_locale = entry.locale;
+    }
+  }
+}
+
+void ApplyRecomputedPersonaIntl(const String& timezone, const String& locale) {
+  base::AutoLock apply_locker(PersonaIntlApplyLock());
+  TimeZoneController::SetPersonaTimeZone(timezone);
+  LocaleController::instance().SetPersonaLocale(locale);
+}
+
+}  // namespace
+
+// static
+void TimeZoneController::UpdatePersonaIntlScope(const void* scope_id,
+                                                const String& timezone_id,
+                                                const String& locale) {
+  if (timezone_id.empty() && locale.empty()) {
+    RemovePersonaIntlScope(scope_id);
+    return;
+  }
+  String effective_timezone;
+  String effective_locale;
+  {
+    base::AutoLock locker(PersonaIntlScopeLock());
+    auto& scopes = PersonaIntlScopes();
+    bool updated = false;
+    for (PersonaIntlEntry& entry : scopes) {
+      if (entry.scope_id == scope_id) {
+        entry.timezone = timezone_id;
+        entry.locale = locale;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      scopes.push_back({scope_id, timezone_id, locale});
+    }
+    RecomputePersonaIntlLocked(&effective_timezone, &effective_locale);
+  }
+  ApplyRecomputedPersonaIntl(effective_timezone, effective_locale);
+}
+
+// static
+void TimeZoneController::RemovePersonaIntlScope(const void* scope_id) {
+  String effective_timezone;
+  String effective_locale;
+  {
+    base::AutoLock locker(PersonaIntlScopeLock());
+    auto& scopes = PersonaIntlScopes();
+    auto it = std::ranges::find_if(
+        scopes, [scope_id](const PersonaIntlEntry& entry) {
+          return entry.scope_id == scope_id;
+        });
+    if (it == scopes.end()) {
+      return;
+    }
+    scopes.erase(it);
+    RecomputePersonaIntlLocked(&effective_timezone, &effective_locale);
+  }
+  ApplyRecomputedPersonaIntl(effective_timezone, effective_locale);
 }
 
 const String& TimeZoneController::GetBaseTimezoneId() {

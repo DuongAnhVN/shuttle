@@ -214,6 +214,12 @@ class PLATFORM_EXPORT FontCache final {
 
   static void AcceptLanguagesChanged(const String&);
 
+  // Shuttle: optional per-profile font family allowlist.
+  static void SetPersonaFontAllowlist(bool enabled,
+                                      const std::vector<std::string>& families);
+  static bool IsPersonaFontAllowlistEnabled();
+  static bool IsFontFamilyAllowedByPersona(const AtomicString& family);
+
 #if BUILDFLAG(IS_ANDROID)
   static AtomicString GetGenericFamilyNameForScript(
       const AtomicString& family_name,

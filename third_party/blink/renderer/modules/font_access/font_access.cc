@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "third_party/blink/renderer/modules/font_access/font_access.h"
+#include "third_party/blink/renderer/platform/fonts/font_cache.h"
 
 #include <algorithm>
 
@@ -152,7 +153,13 @@ void FontAccess::DidGetEnumerationResponse(
   table.ParseFromString(base::as_string_view(mapped_mem));
 
   HeapVector<Member<FontMetadata>> entries;
+  const bool allowlist_enabled = FontCache::IsPersonaFontAllowlistEnabled();
   for (const auto& element : table.fonts()) {
+    const String family_str = String::FromUtf8(element.family());
+    if (allowlist_enabled &&
+        !FontCache::IsFontFamilyAllowedByPersona(AtomicString(family_str))) {
+      continue;
+    }
     // If the optional postscript name filter is set in QueryOptions,
     // only allow items that match.
     if (has_postscript_name_filter &&

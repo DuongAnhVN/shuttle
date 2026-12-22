@@ -160,6 +160,16 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
     return false;
   }
   out->webgpu_blocked = data.webgpu_blocked();
+  out->canvas_noise_token = data.canvas_noise_token();
+  out->audio_noise_token = data.audio_noise_token();
+  out->rects_noise_token = data.rects_noise_token();
+  out->webgl_limits_normalized = data.webgl_limits_normalized();
+  out->speech_voices_hidden = data.speech_voices_hidden();
+  out->battery_status_fixed = data.battery_status_fixed();
+  out->font_allowlist_enabled = data.font_allowlist_enabled();
+  if (!data.ReadFontAllowlist(&out->font_allowlist)) {
+    return false;
+  }
 
   return true;
 }

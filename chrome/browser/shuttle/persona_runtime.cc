@@ -4,19 +4,24 @@
 
 #include "chrome/browser/shuttle/persona_runtime.h"
 
+#include <array>
+#include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <memory>
-
+#include "base/containers/span.h"
+#include "base/numerics/byte_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "build/build_config.h"
 #include "components/embedder_support/user_agent_utils.h"
+#include "crypto/hash.h"
 #include "net/http/http_util.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
 #include "third_party/blink/public/common/user_agent/user_agent_brand_version_type.h"
 #include "third_party/icu/source/common/unicode/unistr.h"
 #include "third_party/icu/source/i18n/unicode/timezone.h"
@@ -34,6 +39,17 @@ int MajorVersion(const std::string& version) {
   int major = 0;
   base::StringToInt(version.substr(0, version.find('.')), &major);
   return major;
+}
+
+uint64_t DerivePurposeToken(uint64_t seed, std::string_view purpose) {
+  crypto::hash::Hasher hasher(crypto::hash::kSha256);
+  std::array<uint8_t, 8> seed_bytes = base::U64ToLittleEndian(seed);
+  hasher.Update(seed_bytes);
+  hasher.Update(base::as_byte_span(purpose));
+  std::array<uint8_t, crypto::hash::kSha256Size> digest;
+  hasher.Finish(digest);
+  uint64_t token = base::U64FromLittleEndian(base::span(digest).first<8>());
+  return token == 0 ? 1 : token;
 }
 
 }  // namespace
@@ -148,6 +164,44 @@ void ApplyPersonaToRendererPrefs(const FingerprintPersona& persona,
   // Always assigned, so a persona the host adapter can match clears the
   // previous persona's block.
   prefs->webgpu_blocked = IsWebGpuBlockedForPersona(persona);
+
+  if (persona.protection.webrtc == "disable_non_proxied_udp") {
+    prefs->webrtc_ip_handling_policy =
+        blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp;
+    prefs->webrtc_ip_handling_urls.clear();
+  } else if (persona.protection.webrtc == "public_interface_only") {
+    if (prefs->webrtc_ip_handling_policy !=
+        blink::mojom::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp) {
+      prefs->webrtc_ip_handling_policy =
+          blink::mojom::WebRtcIpHandlingPolicy::kDefaultPublicInterfaceOnly;
+      prefs->webrtc_ip_handling_urls.clear();
+    }
+  }
+
+  const bool standard_protection = persona.protection.level == "standard";
+  if (standard_protection) {
+    prefs->canvas_noise_token =
+        DerivePurposeToken(persona.seed, "shuttle:canvas:v1");
+    prefs->audio_noise_token =
+        DerivePurposeToken(persona.seed, "shuttle:audio:v1");
+    prefs->rects_noise_token =
+        DerivePurposeToken(persona.seed, "shuttle:rects:v1");
+  } else {
+    prefs->canvas_noise_token = 0;
+    prefs->audio_noise_token = 0;
+    prefs->rects_noise_token = 0;
+  }
+  prefs->webgl_limits_normalized = standard_protection;
+  prefs->speech_voices_hidden = standard_protection;
+  prefs->battery_status_fixed = standard_protection;
+
+  if (persona.protection.fonts.mode == "allowlist") {
+    prefs->font_allowlist_enabled = true;
+    prefs->font_allowlist = persona.protection.fonts.families;
+  } else {
+    prefs->font_allowlist_enabled = false;
+    prefs->font_allowlist.clear();
+  }
 }
 
 void ClearPersonaFromRendererPrefs(blink::RendererPreferences* prefs) {
@@ -164,6 +218,14 @@ void ClearPersonaFromRendererPrefs(blink::RendererPreferences* prefs) {
   prefs->webgl_unmasked_vendor_override.clear();
   prefs->webgl_unmasked_renderer_override.clear();
   prefs->webgpu_blocked = false;
+  prefs->canvas_noise_token = 0;
+  prefs->audio_noise_token = 0;
+  prefs->rects_noise_token = 0;
+  prefs->webgl_limits_normalized = false;
+  prefs->speech_voices_hidden = false;
+  prefs->battery_status_fixed = false;
+  prefs->font_allowlist_enabled = false;
+  prefs->font_allowlist.clear();
 }
 
 }  // namespace shuttle

@@ -27,6 +27,9 @@
 #include "chrome/browser/shuttle/home_tab_manager.h"
 #include "chrome/browser/shuttle/browser_profile_router.h"
 #include "chrome/browser/shuttle/captcha_registry.h"
+#include "chrome/browser/shuttle/fingerprint_persona.h"
+#include "chrome/browser/shuttle/profile_persona_service.h"
+#include "chrome/browser/shuttle/profile_persona_service_factory.h"
 #include "chrome/browser/shuttle/profile_registry.h"
 #include "chrome/browser/shuttle/scope_auth.h"
 #include "chrome/browser/shuttle/switches.h"
@@ -810,8 +813,19 @@ std::vector<content::WebContents*> SessionManager::TabsOf(
 
 gfx::Size SessionManager::SetViewport(content::WebContents* contents,
                                       const gfx::Size& requested) {
-  gfx::Size size(std::clamp(requested.width(), kMinViewport, kMaxViewport),
-                 std::clamp(requested.height(), kMinViewport, kMaxViewport));
+  int max_width = kMaxViewport;
+  int max_height = kMaxViewport;
+  if (ProfilePersonaService* service =
+          ProfilePersonaServiceFactory::GetForProfileIfExists(profile_)) {
+    if (std::optional<FingerprintPersona> persona = service->RunPersona()) {
+      if (persona->screen.width > 0 && persona->screen.height > 0) {
+        max_width = std::min(max_width, persona->screen.width);
+        max_height = std::min(max_height, persona->screen.height);
+      }
+    }
+  }
+  gfx::Size size(std::clamp(requested.width(), kMinViewport, max_width),
+                 std::clamp(requested.height(), kMinViewport, max_height));
   if (AgentTabLease* lease = AgentTabLease::FromWebContents(contents)) {
     // Device emulation: holds for the active tab too.
     lease->set_viewport(size);

@@ -24,6 +24,7 @@
  */
 
 #include "third_party/blink/renderer/modules/webaudio/analyser_node.h"
+#include "third_party/blink/renderer/modules/webaudio/audio_readback_protection.h"
 
 #include "third_party/blink/renderer/bindings/modules/v8/v8_analyser_options.h"
 #include "third_party/blink/renderer/modules/webaudio/analyser_handler.h"
@@ -126,19 +127,33 @@ double AnalyserNode::smoothingTimeConstant() const {
 void AnalyserNode::getFloatFrequencyData(NotShared<DOMFloat32Array> array) {
   GetAnalyserHandler().GetFloatFrequencyData(array.Get(),
                                              context()->currentTime());
+  if (array.Get()) {
+    ApplyAudioNoiseToFloatSpan(GetExecutionContext(), array.Get()->AsSpan(),
+                               1);
+  }
 }
 
 void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
   GetAnalyserHandler().GetByteFrequencyData(array.Get(),
                                             context()->currentTime());
+  if (array.Get()) {
+    ApplyAudioNoiseToByteSpan(GetExecutionContext(), array.Get()->AsSpan(), 2);
+  }
 }
 
 void AnalyserNode::getFloatTimeDomainData(NotShared<DOMFloat32Array> array) {
   GetAnalyserHandler().GetFloatTimeDomainData(array.Get());
+  if (array.Get()) {
+    ApplyAudioNoiseToFloatSpan(GetExecutionContext(), array.Get()->AsSpan(),
+                               3);
+  }
 }
 
 void AnalyserNode::getByteTimeDomainData(NotShared<DOMUint8Array> array) {
   GetAnalyserHandler().GetByteTimeDomainData(array.Get());
+  if (array.Get()) {
+    ApplyAudioNoiseToByteSpan(GetExecutionContext(), array.Get()->AsSpan(), 4);
+  }
 }
 
 void AnalyserNode::ReportDidCreate() {

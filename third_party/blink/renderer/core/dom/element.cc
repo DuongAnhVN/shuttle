@@ -25,6 +25,7 @@
  */
 
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/geometry_protection.h"
 
 #include <algorithm>
 #include <bitset>
@@ -3480,6 +3481,7 @@ DOMRectList* Element::getClientRects() {
     GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
                                                      *element_layout_object);
   }
+  ApplyGeometryNoiseToRects(GetDocument().GetExecutionContext(), &rects);
   return MakeGarbageCollected<DOMRectList>(rects);
 }
 
@@ -3569,7 +3571,9 @@ gfx::RectF Element::GetBoundingClientRectNoLifecycleUpdate() const {
 DOMRect* Element::GetBoundingClientRect() {
   GetDocument().UpdateStyleAndLayoutForNode(this,
                                             DocumentUpdateReason::kJavaScript);
-  return DOMRect::FromRectF(GetBoundingClientRectNoLifecycleUpdate());
+  gfx::RectF rect = GetBoundingClientRectNoLifecycleUpdate();
+  ApplyGeometryNoiseToRect(GetDocument().GetExecutionContext(), &rect);
+  return DOMRect::FromRectF(rect);
 }
 
 DOMRect* Element::GetBoundingClientRectForBinding() {
