@@ -241,7 +241,7 @@ try {
       check('battery fixed charging/100%', v.page.battery.charging === true && v.page.battery.level === 1 && v.page.battery.chargingTime === 0 && v.page.battery.dischargingTime === null);
     }
     check('iframe matches page', v.frame.ua === v.page.ua && v.frame.tz === v.page.tz && v.frame.locale === v.page.locale);
-    check('dedicated worker matches page', v.dw.ua === v.page.ua && v.dw.tz === v.page.tz && v.dw.canvasHash === v.page.fullSlice);
+    check('dedicated worker matches page', v.dw.ua === v.page.ua && v.dw.tz === v.page.tz && v.dw.canvasHash === v.page.fullSlice, JSON.stringify({ dw: v.dw, page: { ua: v.page.ua, tz: v.page.tz, fullSlice: v.page.fullSlice } }));
     check('shared worker matches page', v.sw.ua === v.page.ua && v.sw.tz === v.page.tz && v.sw.locale === v.page.locale);
     if (v.regSw) {
       check('service worker matches page', v.regSw.ua === v.page.ua && v.regSw.tz === v.page.tz && v.regSw.locale === v.page.locale);
