@@ -144,7 +144,8 @@ try {
   const fpText = JSON.stringify(await call('get-fingerprint'));
   check('no seed in get-fingerprint', !fpText.includes('"seed"'));
 
-  const agent = await call('create-agent', { id: 'persona-consistency', name: 'persona-consistency' });
+  const agentId = `persona-${Date.now().toString(36)}`;
+  const agent = await call('create-agent', { id: agentId, name: 'persona-consistency' });
   if (agent.error) throw new Error(`create-agent: ${agent.error}`);
   cleanup(async () => {
     try { await call('delete-agent', { agent: agent.id }); } catch {}
@@ -163,6 +164,9 @@ try {
     awaitPromise: true,
     returnByValue: true,
     expression: `(async () => {
+      if (document.readyState !== 'complete') {
+        await new Promise((r) => window.addEventListener('load', r, { once: true }));
+      }
       const dtf = Intl.DateTimeFormat().resolvedOptions();
       const mq = (q) => window.matchMedia(q).matches;
       const box = document.getElementById('box');
@@ -224,7 +228,7 @@ try {
   }))?.result;
 
   const v = report?.result?.value;
-  check('page report collected', !!v?.page);
+  check('page report collected', !!v?.page, !v?.page ? JSON.stringify(report).slice(0, 400) : '');
   if (v?.page) {
     check('CSS media query matches persona width', v.page.mqWidth === true);
     check('CSS media query matches persona height', v.page.mqHeight === true);
