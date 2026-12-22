@@ -188,7 +188,8 @@ String WorkerGlobalScope::TopLevelSiteForPersona() const {
   const SecurityOrigin* origin = top_level_frame_security_origin()
                                      ? top_level_frame_security_origin()
                                      : GetSecurityOrigin();
-  return origin ? BlinkSchemefulSite(*origin).Serialize() : String();
+  return origin ? BlinkSchemefulSite(origin->ToUrlOrigin()).Serialize()
+                : String();
 }
 
 WorkerGlobalScope::~WorkerGlobalScope() {
