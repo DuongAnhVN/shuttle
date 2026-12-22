@@ -214,7 +214,7 @@ void FontCache::SetPersonaFontAllowlist(
   set.clear();
   if (enabled) {
     for (const std::string& family : families) {
-      String lower = String::FromUTF8(base::as_byte_span(family)).ToAsciiLower();
+      String lower = String::FromUtf8(base::as_byte_span(family)).ToAsciiLower();
       if (!lower.empty()) {
         set.insert(lower);
       }
