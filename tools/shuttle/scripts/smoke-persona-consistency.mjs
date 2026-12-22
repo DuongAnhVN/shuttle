@@ -145,15 +145,18 @@ try {
   check('no seed in get-fingerprint', !fpText.includes('"seed"'));
 
   const agent = await call('create-agent', { name: 'persona-consistency' });
+  if (agent.error) throw new Error(`create-agent: ${agent.error}`);
   cleanup(async () => {
-    try { await call('delete-agent', { agentId: agent.agentId }); } catch {}
+    try { await call('delete-agent', { agent: agent.id }); } catch {}
   });
-  const session = await call('open-session', { agentId: agent.agentId });
+  const session = await call('open-session', { agent: agent.id });
+  if (session.error) throw new Error(`open-session: ${session.error}`);
   cleanup(async () => {
     try { await call('close-session', { sessionId: session.sessionId }); } catch {}
   });
   const tab = await call('allocate-tab', { sessionId: session.sessionId });
-  await call('navigate-tab', { targetId: tab.targetId, url: baseUrl });
+  if (tab.error) throw new Error(`allocate-tab: ${tab.error}`);
+  await call('navigate-tab', { sessionId: session.sessionId, targetId: tab.targetId, url: baseUrl });
 
   const client = await cdp(tab.cdpUrl);
   const report = (await client.send('Runtime.evaluate', {
