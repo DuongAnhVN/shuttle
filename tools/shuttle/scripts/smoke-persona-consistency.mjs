@@ -144,7 +144,7 @@ try {
   const fpText = JSON.stringify(await call('get-fingerprint'));
   check('no seed in get-fingerprint', !fpText.includes('"seed"'));
 
-  const agent = await call('create-agent', { name: 'persona-consistency' });
+  const agent = await call('create-agent', { id: 'persona-consistency', name: 'persona-consistency' });
   if (agent.error) throw new Error(`create-agent: ${agent.error}`);
   cleanup(async () => {
     try { await call('delete-agent', { agent: agent.id }); } catch {}
