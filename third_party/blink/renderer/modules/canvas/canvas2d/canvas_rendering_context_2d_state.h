@@ -294,6 +294,7 @@ class MODULES_EXPORT CanvasRenderingContext2DState final
   const gfx::Vector2dF& ShadowOffset() const { return shadow_offset_; }
 
   void SetShadowBlur(double);
+  void SetShadowBlurScale(float scale) { shadow_blur_scale_ = scale; }
   double ShadowBlur() const { return shadow_blur_; }
 
   void SetShadowColor(Color);
@@ -385,6 +386,7 @@ class MODULES_EXPORT CanvasRenderingContext2DState final
 
   gfx::Vector2dF shadow_offset_;
   double shadow_blur_;
+  float shadow_blur_scale_ = 1.0f;
   Color shadow_color_;
   mutable sk_sp<cc::DrawLooper> empty_draw_looper_;
   mutable sk_sp<cc::DrawLooper> shadow_only_draw_looper_;

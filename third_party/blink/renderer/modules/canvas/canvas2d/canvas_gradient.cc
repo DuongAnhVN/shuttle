@@ -24,6 +24,8 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <algorithm>
+
 #include "third_party/blink/renderer/modules/canvas/canvas2d/canvas_gradient.h"
 
 #include "third_party/blink/renderer/bindings/modules/v8/v8_color_interpolation_method.h"
@@ -155,7 +157,11 @@ void CanvasGradient::addColorStop(double value,
     return;
   }
 
-  gradient_->AddColorStop(value, color);
+  const double adjusted_value =
+      stop_offset_delta_ == 0.0
+          ? value
+          : std::clamp(value + stop_offset_delta_, 0.0, 1.0);
+  gradient_->AddColorStop(adjusted_value, color);
 }
 
 void CanvasGradient::setColorInterpolationMethod(

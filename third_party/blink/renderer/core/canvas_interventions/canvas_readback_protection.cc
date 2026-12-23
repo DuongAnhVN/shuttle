@@ -82,59 +82,60 @@ void ApplyCanvasNoiseToPixels(const ExecutionContext* context,
                               base::span<uint8_t> pixels,
                               int width,
                               int height) {
-  if (width <= 0 || height <= 0) {
-    return;
-  }
-  std::optional<uint64_t> token = EffectiveCanvasNoiseToken(context);
-  if (!token) {
-    return;
-  }
-  const size_t expected_bytes =
-      static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-  if (pixels.size() < expected_bytes) {
-    return;
-  }
-  NoiseHash token_hash{NoiseToken(*token)};
-  NoisePixels(token_hash, pixels.first(expected_bytes), width, height);
+  // Readback pixel perturbation is intentionally disabled in favor of
+  // deterministic drawing-time Canvas 2D perturbations so solid-color fills
+  // remain exact and repeated reads stay consistent.
+  (void)context;
+  (void)pixels;
+  (void)width;
+  (void)height;
 }
 
 bool ApplyCanvasNoiseToSnapshot(const ExecutionContext* context,
                                 scoped_refptr<StaticBitmapImage>* image) {
-  if (!image || !*image) {
-    return false;
-  }
+  (void)context;
+  (void)image;
+  return false;
+}
+
+float CanvasCurveOffsetForContext(const ExecutionContext* context,
+                                  uint64_t salt) {
   std::optional<uint64_t> token = EffectiveCanvasNoiseToken(context);
   if (!token) {
-    return false;
+    return 0.0f;
   }
-  PaintImage paint_image = (*image)->PaintImageForCurrentFrame();
-  const int width = paint_image.width();
-  const int height = paint_image.height();
-  if (width <= 0 || height <= 0) {
-    return false;
+  const uint64_t h = SplitMix64(*token ^ salt);
+  // Magnitude in [0.003, 0.015] with deterministic sign.
+  const double unit = static_cast<double>(h & 0xFFFFFFULL) /
+                      static_cast<double>(0xFFFFFFULL);
+  const double mag = 0.003 + unit * (0.015 - 0.003);
+  return static_cast<float>((h >> 24) & 1ULL ? mag : -mag);
+}
+
+float CanvasShadowBlurScaleForContext(const ExecutionContext* context) {
+  std::optional<uint64_t> token = EffectiveCanvasNoiseToken(context);
+  if (!token) {
+    return 1.0f;
   }
-  SkImageInfo info = SkImageInfo::Make(
-      width, height, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType,
-      paint_image.GetSkImageInfo().refColorSpace());
-  const size_t byte_size = info.computeMinByteSize();
-  if (byte_size == 0 || SkImageInfo::ByteSizeOverflowed(byte_size)) {
-    return false;
+  const uint64_t h = SplitMix64(*token ^ 0x736861646f7731ULL);
+  // Scale factor 1.0 +/- [0.005, 0.03].
+  const double unit = static_cast<double>(h & 0xFFFFFFULL) /
+                      static_cast<double>(0xFFFFFFULL);
+  const double delta = 0.005 + unit * (0.03 - 0.005);
+  return static_cast<float>((h >> 24) & 1ULL ? (1.0 + delta) : (1.0 - delta));
+}
+
+double CanvasGradientStopDeltaForContext(const ExecutionContext* context) {
+  std::optional<uint64_t> token = EffectiveCanvasNoiseToken(context);
+  if (!token) {
+    return 0.0;
   }
-  Vector<uint8_t> pixels(static_cast<wtf_size_t>(byte_size));
-  if (!paint_image.readPixels(info, pixels.data(), info.minRowBytes(), 0, 0)) {
-    return false;
-  }
-  NoiseHash token_hash{NoiseToken(*token)};
-  NoisePixels(token_hash, base::span(pixels), width, height);
-  sk_sp<SkData> data = SkData::MakeWithCopy(pixels.data(), pixels.size());
-  sk_sp<SkImage> sk_image =
-      SkImages::RasterFromData(info, std::move(data), info.minRowBytes());
-  if (!sk_image) {
-    return false;
-  }
-  *image = UnacceleratedStaticBitmapImage::Create(std::move(sk_image),
-                                                  (*image)->Orientation());
-  return true;
+  const uint64_t h = SplitMix64(*token ^ 0x6772616431ULL);
+  // Offset delta in +/- [0.003, 0.02].
+  const double unit = static_cast<double>(h & 0xFFFFFFULL) /
+                      static_cast<double>(0xFFFFFFULL);
+  const double delta = 0.003 + unit * (0.02 - 0.003);
+  return (h >> 24) & 1ULL ? delta : -delta;
 }
 
 }  // namespace blink

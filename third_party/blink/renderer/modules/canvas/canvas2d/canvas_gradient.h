@@ -60,6 +60,8 @@ class MODULES_EXPORT CanvasGradient final : public ScriptWrappable {
 
   Gradient* GetGradient() const { return gradient_.get(); }
 
+  void SetStopOffsetDelta(double delta) { stop_offset_delta_ = delta; }
+
   void addColorStop(double value, const String& color, ExceptionState&);
 
   V8ColorInterpolationMethod colorInterpolationMethod() const {
@@ -88,6 +90,7 @@ class MODULES_EXPORT CanvasGradient final : public ScriptWrappable {
   V8HueInterpolationMethod hue_interpolation_method_{
       V8HueInterpolationMethod::Enum::kShorter};
   bool premultiplied_alpha_ = false;
+  double stop_offset_delta_ = 0.0;
 };
 
 }  // namespace blink

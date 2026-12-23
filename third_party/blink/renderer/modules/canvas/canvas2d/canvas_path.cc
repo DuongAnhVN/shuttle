@@ -46,6 +46,7 @@
 #include "base/numerics/safe_conversions.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_dom_point_init.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_dompointinit_unrestricteddouble.h"
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"  // IWYU pragma: keep (https://github.com/clangd/clangd/issues/2044)
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/platform/bindings/exception_code.h"
@@ -157,6 +158,9 @@ void CanvasPath::quadraticCurveTo(double double_cpx,
     return;
   }
   UpdatePathFromLineOrArcIfNecessaryForMutation();
+  const ExecutionContext* context = GetTopExecutionContext();
+  cpx += CanvasCurveOffsetForContext(context, 0x717561645f78ULL);
+  cpy += CanvasCurveOffsetForContext(context, 0x717561645f79ULL);
   gfx::PointF p1(x, y);
   gfx::PointF cp(cpx, cpy);
 
@@ -190,6 +194,11 @@ void CanvasPath::bezierCurveTo(double double_cp1x,
     return;
   }
   UpdatePathFromLineOrArcIfNecessaryForMutation();
+  const ExecutionContext* context = GetTopExecutionContext();
+  cp1x += CanvasCurveOffsetForContext(context, 0x62657a315f78ULL);
+  cp1y += CanvasCurveOffsetForContext(context, 0x62657a315f79ULL);
+  cp2x += CanvasCurveOffsetForContext(context, 0x62657a325f78ULL);
+  cp2y += CanvasCurveOffsetForContext(context, 0x62657a325f79ULL);
 
   gfx::PointF p1(x, y);
   gfx::PointF cp1(cp1x, cp1y);
@@ -453,6 +462,12 @@ void CanvasPath::arc(double double_x,
     return;
   }
 
+  const float radius_delta =
+      CanvasCurveOffsetForContext(GetTopExecutionContext(), 0x6172635f72ULL);
+  if (radius + radius_delta > 0.0f) {
+    radius += radius_delta;
+  }
+
   CanonicalizeAngle(&start_angle, &end_angle);
   end_angle = AdjustEndAngle(start_angle, end_angle, anticlockwise);
 
@@ -521,6 +536,16 @@ void CanvasPath::ellipse(double double_x,
     DegenerateEllipse(this, x, y, radius_x, radius_y, rotation, start_angle,
                       adjusted_end_angle, anticlockwise);
     return;
+  }
+
+  const ExecutionContext* context = GetTopExecutionContext();
+  const float rx_delta = CanvasCurveOffsetForContext(context, 0x656c6c5f78ULL);
+  const float ry_delta = CanvasCurveOffsetForContext(context, 0x656c6c5f79ULL);
+  if (radius_x + rx_delta > 0.0f) {
+    radius_x += rx_delta;
+  }
+  if (radius_y + ry_delta > 0.0f) {
+    radius_y += ry_delta;
   }
 
   path_builder_.AddEllipse(gfx::PointF(x, y), radius_x, radius_y, rotation,

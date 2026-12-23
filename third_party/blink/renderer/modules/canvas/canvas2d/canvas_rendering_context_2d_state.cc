@@ -193,6 +193,7 @@ CanvasRenderingContext2DState::CanvasRenderingContext2DState(
       image_flags_(other.image_flags_),
       shadow_offset_(other.shadow_offset_),
       shadow_blur_(other.shadow_blur_),
+      shadow_blur_scale_(other.shadow_blur_scale_),
       shadow_color_(other.shadow_color_),
       empty_draw_looper_(other.empty_draw_looper_),
       shadow_only_draw_looper_(other.shadow_only_draw_looper_),
@@ -651,7 +652,8 @@ sk_sp<cc::DrawLooper>& CanvasRenderingContext2DState::EmptyDrawLooper() const {
 }
 
 float CanvasRenderingContext2DState::ShadowBlurAsSigma() const {
-  return ShadowData::BlurRadiusToStdDev(ClampTo<float>(shadow_blur_));
+  return ShadowData::BlurRadiusToStdDev(
+      ClampTo<float>(shadow_blur_ * shadow_blur_scale_));
 }
 
 sk_sp<cc::DrawLooper>& CanvasRenderingContext2DState::ShadowOnlyDrawLooper()

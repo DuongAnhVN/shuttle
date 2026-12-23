@@ -49,6 +49,16 @@ CORE_EXPORT bool ApplyCanvasNoiseToSnapshot(
     const ExecutionContext* context,
     scoped_refptr<StaticBitmapImage>* image);
 
+// Deterministic drawing-time perturbations for Canvas 2D derived from the
+// per-profile, per-site canvas noise token. Returns neutral values (0.0 / 1.0)
+// when canvas protection is disabled for |context|.
+CORE_EXPORT float CanvasCurveOffsetForContext(const ExecutionContext* context,
+                                              uint64_t salt);
+CORE_EXPORT float CanvasShadowBlurScaleForContext(
+    const ExecutionContext* context);
+CORE_EXPORT double CanvasGradientStopDeltaForContext(
+    const ExecutionContext* context);
+
 }  // namespace blink
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_CANVAS_READBACK_PROTECTION_H_

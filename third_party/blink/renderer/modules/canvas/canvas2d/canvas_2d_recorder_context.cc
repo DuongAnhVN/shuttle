@@ -43,6 +43,7 @@
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_object_objectarray_string.h"
+#include "third_party/blink/renderer/core/canvas_interventions/canvas_readback_protection.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_begin_layer_options.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_fill_rule.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_texture_format.h"
@@ -1236,6 +1237,8 @@ void Canvas2DRecorderContext::setShadowBlur(double blur) {
   if (state.ShadowBlur() == blur) {
     return;
   }
+  state.SetShadowBlurScale(
+      CanvasShadowBlurScaleForContext(GetTopExecutionContext()));
   state.SetShadowBlur(ClampTo<float>(blur));
 }
 
@@ -2393,8 +2396,11 @@ CanvasGradient* Canvas2DRecorderContext::createLinearGradient(double x0,
   float fx1 = ClampTo<float>(x1);
   float fy1 = ClampTo<float>(y1);
 
-  return MakeGarbageCollected<CanvasGradient>(gfx::PointF(fx0, fy0),
-                                              gfx::PointF(fx1, fy1));
+  auto* gradient = MakeGarbageCollected<CanvasGradient>(gfx::PointF(fx0, fy0),
+                                                      gfx::PointF(fx1, fy1));
+  gradient->SetStopOffsetDelta(
+      CanvasGradientStopDeltaForContext(GetTopExecutionContext()));
+  return gradient;
 }
 
 CanvasGradient* Canvas2DRecorderContext::createRadialGradient(
@@ -2426,8 +2432,11 @@ CanvasGradient* Canvas2DRecorderContext::createRadialGradient(
   float fy1 = ClampTo<float>(y1);
   float fr1 = ClampTo<float>(r1);
 
-  return MakeGarbageCollected<CanvasGradient>(gfx::PointF(fx0, fy0), fr0,
-                                              gfx::PointF(fx1, fy1), fr1);
+  auto* gradient = MakeGarbageCollected<CanvasGradient>(
+      gfx::PointF(fx0, fy0), fr0, gfx::PointF(fx1, fy1), fr1);
+  gradient->SetStopOffsetDelta(
+      CanvasGradientStopDeltaForContext(GetTopExecutionContext()));
+  return gradient;
 }
 
 CanvasGradient* Canvas2DRecorderContext::createConicGradient(double startAngle,
@@ -2449,7 +2458,11 @@ CanvasGradient* Canvas2DRecorderContext::createConicGradient(double startAngle,
   // |startAngle| at 0 starts from x-axis.
   a = base::RadToDeg(a) + 90;
 
-  return MakeGarbageCollected<CanvasGradient>(a, gfx::PointF(x, y));
+  auto* gradient =
+      MakeGarbageCollected<CanvasGradient>(a, gfx::PointF(x, y));
+  gradient->SetStopOffsetDelta(
+      CanvasGradientStopDeltaForContext(GetTopExecutionContext()));
+  return gradient;
 }
 
 CanvasPattern* Canvas2DRecorderContext::createPattern(
