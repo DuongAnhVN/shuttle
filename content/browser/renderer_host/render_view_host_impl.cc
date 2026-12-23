@@ -87,6 +87,7 @@
 #include "services/network/public/cpp/features.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/mojom/page/prerender_page_param.mojom.h"
 #include "third_party/perfetto/include/perfetto/tracing/traced_value.h"
@@ -274,6 +275,13 @@ void RenderViewHostImpl::GetPlatformSpecificPrefs(
         command_line->GetSwitchValueASCII(switches::kSystemFontFamily);
   } else {
     prefs->system_font_family_name = gfx::Font().GetFontName();
+#if BUILDFLAG(IS_LINUX)
+    // browser: a Linux build presenting Windows has Windows' system font,
+    // the message font its NONCLIENTMETRICS names.
+    if (blink::PresentsWindowsPlatform()) {
+      prefs->system_font_family_name = "Segoe UI";
+    }
+#endif
   }
 #elif BUILDFLAG(IS_FUCHSIA)
   // Make Blink's "focus ring" invisible. The focus ring is a hairline border

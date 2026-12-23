@@ -27,6 +27,10 @@
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/wtf/text/format.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/renderer/platform/graphics/gpu/windows_gpu_profile.h"
+#endif
+
 namespace blink {
 
 namespace {
@@ -97,6 +101,14 @@ GPUAdapter::GPUAdapter(
 
   vendor_ = String::FromUtf8(info.vendor);
   architecture_ = String::FromUtf8(info.architecture);
+#if BUILDFLAG(IS_LINUX)
+  // browser: a Linux build presenting Windows names a Windows GPU
+  // (windows_gpu_profile.h).
+  if (PresentsWindowsGpu()) {
+    vendor_ = kWindowsGpuWebgpuVendor;
+    architecture_ = kWindowsGpuWebgpuArchitecture;
+  }
+#endif
   if (info.deviceID <= 0xffff) {
     device_ = Format("0x{:04x}", info.deviceID);
   } else {
@@ -112,12 +124,40 @@ GPUAdapter::GPUAdapter(
   }
   subgroup_min_size_ = info.subgroupMinSize;
   subgroup_max_size_ = info.subgroupMaxSize;
+#if BUILDFLAG(IS_LINUX)
+  // browser: and that GPU's Direct3D 12 subgroup sizes.
+  if (PresentsWindowsGpu()) {
+    if (std::optional<std::array<uint32_t, 2>> range =
+            WindowsGpuSubgroupRange(vendor_.Utf8(), architecture_.Utf8())) {
+      subgroup_min_size_ = (*range)[0];
+      subgroup_max_size_ = (*range)[1];
+    }
+  }
+#endif
   power_preference_ = powerProperties.powerPreference;
 
   features_ = MakeFeatureNameSet(GetHandle());
+#if BUILDFLAG(IS_LINUX)
+  // browser: the features a Windows machine's adapter reports.
+  if (PresentsWindowsGpu()) {
+    features_ = MakeGarbageCollected<GPUSupportedFeatures>();
+    for (std::string_view name : WindowsGpuWebgpuFeatures()) {
+      if (std::optional<V8GPUFeatureName> feature =
+              V8GPUFeatureName::Create(String::FromUtf8(name))) {
+        features_->AddFeatureName(*feature);
+      }
+    }
+  }
+#endif
 
   GPUSupportedLimits::ComboLimits limits;
   GetHandle().GetLimits(limits.GetLinked());
+#if BUILDFLAG(IS_LINUX)
+  // browser: and its limits.
+  if (PresentsWindowsGpu()) {
+    ApplyWindowsGpuWebgpuLimits(limits, limits);
+  }
+#endif
   limits_ = MakeGarbageCollected<GPUSupportedLimits>(limits);
 
   info_ = CreateAdapterInfoForAdapter();
@@ -125,6 +165,12 @@ GPUAdapter::GPUAdapter(
 
 GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
   bool is_fallback_adapter = adapter_type_ == wgpu::AdapterType::CPU;
+#if BUILDFLAG(IS_LINUX)
+  // browser: a Windows machine's adapter is its GPU, never a fallback.
+  if (PresentsWindowsGpu()) {
+    is_fallback_adapter = false;
+  }
+#endif
 
   GPUAdapterInfo* info;
   if (RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled()) {

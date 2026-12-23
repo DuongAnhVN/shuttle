@@ -167,7 +167,8 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
   out->speech_voices_hidden = data.speech_voices_hidden();
   out->battery_status_fixed = data.battery_status_fixed();
   out->font_allowlist_enabled = data.font_allowlist_enabled();
-  if (!data.ReadFontAllowlist(&out->font_allowlist)) {
+  if (!data.ReadFontAllowlist(&out->font_allowlist) ||
+      !data.ReadPersonaOs(&out->persona_os)) {
     return false;
   }
 

@@ -13,8 +13,22 @@
 #include "base/no_destructor.h"
 #include "base/task/thread_pool.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
+#include "build/build_config.h"
 #include "ui/gfx/font_render_params.h"
 #include "ui/gfx/switches.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include <cstdlib>
+#include <set>
+
+#include "base/base_paths.h"
+#include "base/command_line.h"
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
+#include "base/logging.h"
+#include "base/path_service.h"
+#include "ui/gfx/linux/fontconfig_font_files.h"
+#endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "base/check_deref.h"
@@ -26,6 +40,129 @@
 namespace gfx {
 
 namespace {
+
+#if BUILDFLAG(IS_LINUX)
+FontconfigFontFilesProvider& FontFilesProvider() {
+  static base::NoDestructor<FontconfigFontFilesProvider> provider;
+  return *provider;
+}
+
+constexpr char kWindowsScanRules[] = R"(<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <match target="scan"><test name="family"><string>Microsoft Sans Serif</string></test><edit name="family" mode="append"><string>MS Sans Serif</string></edit></match>
+  <match target="scan"><test name="family"><string>Times New Roman</string></test><edit name="family" mode="append"><string>MS Serif</string></edit></match>
+  <match target="scan"><test name="family"><string>Franklin Gothic Medium</string></test><edit name="family" mode="append"><string>Franklin Gothic</string></edit></match>
+  <match target="scan"><test name="family"><string>Segoe UI Variable</string></test><test name="variable"><bool>true</bool></test><edit name="family" mode="assign"><string>Segoe UI Variable Text</string></edit></match>
+  <match target="scan"><test name="family"><string>Segoe UI Variable</string></test><test name="style" compare="contains"><string>Display</string></test><edit name="family" mode="assign"><string>Segoe UI Variable Display</string></edit></match>
+  <match target="scan"><test name="family"><string>Segoe UI Variable</string></test><test name="style" compare="contains"><string>Small</string></test><edit name="family" mode="assign"><string>Segoe UI Variable Small</string></edit></match>
+  <match target="scan"><test name="family"><string>Segoe UI Variable</string></test><test name="style" compare="contains"><string>Text</string></test><edit name="family" mode="assign"><string>Segoe UI Variable Text</string></edit></match>
+  <match target="scan"><test name="family"><string>Segoe UI Variable</string></test><test name="style"><string>Regular</string></test><edit name="family" mode="assign"><string>Segoe UI Variable Text</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="variable"><bool>true</bool></test><edit name="family" mode="assign"><string>Sitka Text</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Banner</string></test><edit name="family" mode="assign"><string>Sitka Banner</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Display</string></test><edit name="family" mode="assign"><string>Sitka Display</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Subheading</string></test><edit name="family" mode="assign"><string>Sitka Subheading</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Heading</string></test><edit name="family" mode="assign"><string>Sitka Heading</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Small</string></test><edit name="family" mode="assign"><string>Sitka Small</string></edit></match>
+  <match target="scan"><test name="family"><string>Sitka</string></test><test name="style" compare="contains"><string>Text</string></test><edit name="family" mode="assign"><string>Sitka Text</string></edit></match>
+  <match target="scan"><test name="family"><string>Malgun Gothic Semilight</string></test><edit name="family" mode="delete"/></match>
+  <match target="scan"><test name="family"><string>Segoe UI Semilight</string></test><edit name="family" mode="delete"/></match>
+  <match target="scan"><test name="family"><string>Leelawadee UI Semilight</string></test><edit name="family" mode="delete"/></match>
+  <match target="scan"><test name="family"><string>Nirmala UI Semilight</string></test><edit name="family" mode="delete"/></match>
+  <match target="scan"><test name="family"><string>Nirmala Text Semilight</string></test><edit name="family" mode="delete"/></match>
+  <match target="scan"><test name="family"><string>Yu Gothic UI Semilight</string></test><edit name="family" mode="delete"/></match>
+</fontconfig>
+)";
+
+void AppendWindowsFontPackToConfig(FcConfig* config) {
+  if (!config || base::CommandLine::ForCurrentProcess()->HasSwitch("type")) {
+    return;
+  }
+  std::vector<base::FilePath> files;
+  if (FontFilesProvider()) {
+    files = FontFilesProvider().Run();
+  }
+  std::vector<base::FilePath> dirs;
+  if (files.empty()) {
+    if (const char* env_dir = std::getenv("SHUTTLE_WINDOWS_FONTS_DIR");
+        env_dir && *env_dir) {
+      base::FilePath p(env_dir);
+      if (base::DirectoryExists(p)) {
+        dirs.push_back(p);
+      }
+    }
+    if (dirs.empty()) {
+      if (const char* home = std::getenv("HOME"); home && *home) {
+        base::FilePath p =
+            base::FilePath(home).Append(".local/share/shuttle/fonts/windows");
+        if (base::DirectoryExists(p)) {
+          dirs.push_back(p);
+        }
+      }
+    }
+    if (dirs.empty()) {
+      base::FilePath exe_dir;
+      if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
+        base::FilePath root = exe_dir.Append("browser_fonts");
+        if (base::DirectoryExists(root.Append("windows"))) {
+          dirs.push_back(root.Append("windows"));
+        } else if (base::DirectoryExists(root.Append("base_win11"))) {
+          dirs.push_back(root.Append("base_win11"));
+          if (base::DirectoryExists(root.Append("emoji_v151"))) {
+            dirs.push_back(root.Append("emoji_v151"));
+          }
+        }
+      }
+    }
+    if (dirs.empty()) {
+      base::FilePath wsl_win_fonts("/mnt/c/Windows/Fonts");
+      if (base::DirectoryExists(wsl_win_fonts)) {
+        dirs.push_back(wsl_win_fonts);
+      }
+    }
+  }
+  if (files.empty() && dirs.empty()) {
+    return;
+  }
+  FcConfigParseAndLoadFromMemory(
+      config, reinterpret_cast<const FcChar8*>(kWindowsScanRules), FcTrue);
+  for (const base::FilePath& dir : dirs) {
+    base::FileEnumerator fonts(dir, /*recursive=*/false,
+                               base::FileEnumerator::FILES);
+    for (base::FilePath file = fonts.Next(); !file.empty();
+         file = fonts.Next()) {
+      files.push_back(file);
+    }
+  }
+  for (const base::FilePath& file : files) {
+    FcConfigAppFontAddFile(
+        config, reinterpret_cast<const FcChar8*>(file.value().c_str()));
+  }
+}
+
+std::vector<std::string> ExtractFamiliesFromSet(FcFontSet* set) {
+  std::vector<std::string> out;
+  if (!set) {
+    return out;
+  }
+  std::set<std::string> seen;
+  for (int i = 0; i < set->nfont; ++i) {
+    FcPattern* pat = set->fonts[i];
+    for (int j = 0;; ++j) {
+      FcChar8* family = nullptr;
+      if (FcPatternGetString(pat, FC_FAMILY, j, &family) != FcResultMatch ||
+          !family) {
+        break;
+      }
+      std::string s(reinterpret_cast<const char*>(family));
+      if (!s.empty() && seen.insert(s).second) {
+        out.push_back(std::move(s));
+      }
+    }
+  }
+  return out;
+}
+#endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_CHROMEOS)
 constexpr base::FilePath::CharType kGoogleSansVariablePath[] =
@@ -61,10 +198,11 @@ class COMPONENT_EXPORT(GFX) GlobalFontConfig {
     // interface.
     FcInit();
 
-    // Increment the reference counter to avoid the config to be deleted while
-    // being used (see http://crbug.com/1004254).
     fc_config_ = FcConfigGetCurrent();
     FcConfigReference(fc_config_);
+#if BUILDFLAG(IS_LINUX)
+    AppendWindowsFontPackToConfig(fc_config_);
+#endif
 #if BUILDFLAG(IS_CHROMEOS)
     // TODO(b/268691415): Leave until M119 when all builds have the variable
     // font.
@@ -211,6 +349,18 @@ bool GetFontConfigPropertyAsBool(FcPattern* pattern, const char* property) {
 
 void InitializeGlobalFontConfigAsync() {
   CHECK(base::FeatureList::IsEnabled(features::kAsyncFontconfigInitialization));
+#if BUILDFLAG(IS_LINUX)
+  // browser: CreateWindowsFontConfig() swaps Fontconfig's current config
+  // inside GlobalFontConfig's constructor; initialize synchronously in the
+  // browser process when presenting Windows so earlier lookups cannot race and
+  // observe the host's fonts.
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  if (!cmd->HasSwitch(::switches::kUseChromiumDefaults) &&
+      !cmd->HasSwitch("type")) {
+    GlobalFontConfig::GetInstance();
+    return;
+  }
+#endif
   if (base::ThreadPoolInstance::Get()) {
     base::ThreadPool::PostTask(
         FROM_HERE,
@@ -221,6 +371,12 @@ void InitializeGlobalFontConfigAsync() {
     GlobalFontConfig::GetInstance();
   }
 }
+
+#if BUILDFLAG(IS_LINUX)
+void SetFontconfigFontFilesProvider(FontconfigFontFilesProvider provider) {
+  FontFilesProvider() = std::move(provider);
+}
+#endif
 
 FcConfig* GetGlobalFontConfig() {
   return GlobalFontConfig::GetInstance()->Get();
@@ -325,5 +481,26 @@ bool AddAppFontDir(const base::FilePath& dir) {
   return CHECK_DEREF(GlobalFontConfig::GetInstance()).AddAppFontDir(dir);
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_LINUX)
+const std::vector<std::string>& GetShuttleWindowsFontFamilies() {
+  static const base::NoDestructor<std::vector<std::string>> families([] {
+    FcConfig* cfg = GetGlobalFontConfig();
+    return cfg ? ExtractFamiliesFromSet(
+                     FcConfigGetFonts(cfg, FcSetApplication))
+               : std::vector<std::string>{};
+  }());
+  return *families;
+}
+
+const std::vector<std::string>& GetShuttleLinuxFontFamilies() {
+  static const base::NoDestructor<std::vector<std::string>> families([] {
+    FcConfig* cfg = GetGlobalFontConfig();
+    return cfg ? ExtractFamiliesFromSet(FcConfigGetFonts(cfg, FcSetSystem))
+               : std::vector<std::string>{};
+  }());
+  return *families;
+}
+#endif  // BUILDFLAG(IS_LINUX)
 
 }  // namespace gfx

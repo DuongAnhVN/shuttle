@@ -45,6 +45,7 @@
 #include "media/media_buildflags.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/icu/source/common/unicode/uchar.h"
 #include "third_party/icu/source/common/unicode/uscript.h"
@@ -333,6 +334,95 @@ Profile* GetProfileForPrefs(WebContents* contents) {
 #endif
 }
 
+#if BUILDFLAG(IS_LINUX)
+// browser: the font defaults Windows registers (locale_settings_win.grd and
+// the kFontDefaults entries Windows has), the fixed font as ClearType picks
+// it, for a Linux build presenting Windows.
+struct WindowsFontDefault {
+  const char* pref_name;
+  const char* family;
+};
+
+constexpr auto kWindowsFontDefaults = std::to_array<WindowsFontDefault>({
+    {prefs::kWebKitStandardFontFamily, "Times New Roman"},
+    {prefs::kWebKitFixedFontFamily, "Consolas"},
+    {prefs::kWebKitSerifFontFamily, "Times New Roman"},
+    {prefs::kWebKitSansSerifFontFamily, "Arial"},
+    {prefs::kWebKitCursiveFontFamily, "Comic Sans MS"},
+    {prefs::kWebKitFantasyFontFamily, "Impact"},
+    {prefs::kWebKitMathFontFamily, "Cambria Math"},
+    {prefs::kWebKitStandardFontFamilyJapanese,
+     ",Noto Sans JP,Noto Sans CJK JP,Meiryo,Yu Gothic"},
+    {prefs::kWebKitFixedFontFamilyJapanese, ",BIZ UDGothic,MS Gothic"},
+    {prefs::kWebKitSerifFontFamilyJapanese,
+     ",Noto Serif JP,Noto Serif CJK JP,Yu Mincho,MS PMincho"},
+    {prefs::kWebKitSansSerifFontFamilyJapanese,
+     ",Noto Sans JP,Noto Sans CJK JP,Meiryo,Yu Gothic"},
+    {prefs::kWebKitStandardFontFamilyKorean,
+     ",Noto Sans KR,Noto Sans CJK KR,Malgun Gothic"},
+    {prefs::kWebKitSerifFontFamilyKorean,
+     ",Noto Serif KR,Noto Serif CJK KR,Batang"},
+    {prefs::kWebKitSansSerifFontFamilyKorean,
+     ",Noto Sans KR,Noto Sans CJK KR,Malgun Gothic"},
+    {prefs::kWebKitStandardFontFamilySimplifiedHan,
+     ",Noto Sans SC,Noto Sans CJK SC,Microsoft YaHei"},
+    {prefs::kWebKitSerifFontFamilySimplifiedHan,
+     ",Noto Serif SC,Noto Serif CJK SC,Simsun"},
+    {prefs::kWebKitSansSerifFontFamilySimplifiedHan,
+     ",Noto Sans SC,Noto Sans CJK SC,Microsoft YaHei"},
+    {prefs::kWebKitStandardFontFamilyTraditionalHan,
+     ",Noto Sans TC,Noto Sans CJK TC,Microsoft JhengHei"},
+    {prefs::kWebKitSerifFontFamilyTraditionalHan,
+     ",Noto Serif TC,Noto Serif CJK TC,PMingLiU"},
+    {prefs::kWebKitSansSerifFontFamilyTraditionalHan,
+     ",Noto Sans TC,Noto Sans CJK TC,Microsoft JhengHei"},
+    {prefs::kWebKitStandardFontFamilyDevanagari, "Nirmala UI"},
+    {prefs::kWebKitFixedFontFamilyDevanagari, "Consolas"},
+    {prefs::kWebKitSerifFontFamilyDevanagari, "Nirmala UI"},
+    {prefs::kWebKitSansSerifFontFamilyDevanagari, "Nirmala UI"},
+    {"webkit.webprefs.fonts.cursive.Hans", "KaiTi"},
+    {"webkit.webprefs.fonts.cursive.Hant", "DFKai-SB"},
+    {"webkit.webprefs.fonts.fixed.Arab", "Courier New"},
+    {prefs::kWebKitSansSerifFontFamilyArabic, "Segoe UI"},
+    {prefs::kWebKitStandardFontFamilyArabicNastaliq,
+     ",Noto Nastaliq Urdu,Aldhabi,Urdu Typesetting,Segoe UI"},
+    {prefs::kWebKitSerifFontFamilyArabicNastaliq,
+     ",Noto Nastaliq Urdu,Aldhabi,Urdu Typesetting,Segoe UI"},
+    {prefs::kWebKitSansSerifFontFamilyArabicNastaliq,
+     ",Noto Nastaliq Urdu,Aldhabi,Urdu Typesetting,Segoe UI"},
+    {"webkit.webprefs.fonts.standard.Cyrl", "Times New Roman"},
+    {"webkit.webprefs.fonts.fixed.Cyrl", "Courier New"},
+    {"webkit.webprefs.fonts.serif.Cyrl", "Times New Roman"},
+    {"webkit.webprefs.fonts.sansserif.Cyrl", "Arial"},
+    {"webkit.webprefs.fonts.standard.Grek", "Times New Roman"},
+    {"webkit.webprefs.fonts.fixed.Grek", "Courier New"},
+    {"webkit.webprefs.fonts.serif.Grek", "Times New Roman"},
+    {"webkit.webprefs.fonts.sansserif.Grek", "Arial"},
+    {prefs::kWebKitFixedFontFamilyKorean, "Gulimche"},
+    {"webkit.webprefs.fonts.cursive.Hang", "Gungsuh"},
+    {prefs::kWebKitFixedFontFamilySimplifiedHan, "NSimsun"},
+    {prefs::kWebKitFixedFontFamilyTraditionalHan, "MingLiU"},
+});
+
+// browser: registers kWindowsFontDefaults as RegisterProfilePrefs() registers
+// kFontDefaults, leaving out the browser locale's own script.
+void RegisterWindowsFontDefaults(user_prefs::PrefRegistrySyncable* registry,
+                                 UScriptCode browser_script,
+                                 std::set<std::string>& fonts_with_defaults) {
+  for (const WindowsFontDefault& pref : kWindowsFontDefaults) {
+    if (browser_script == GetScriptOfFontPref(pref.pref_name)) {
+      continue;
+    }
+    std::string value = pref.family;
+    if (value.starts_with(',')) {
+      value = gfx::FontList::FirstAvailableOrFirst(value);
+    }
+    registry->RegisterStringPref(pref.pref_name, value);
+    fonts_with_defaults.insert(pref.pref_name);
+  }
+}
+#endif  // BUILDFLAG(IS_LINUX)
+
 }  // namespace
 
 PrefsTabHelper::PrefsTabHelper(WebContents* contents)
@@ -440,7 +530,20 @@ void PrefsTabHelper::RegisterProfilePrefs(
   // Register font prefs that have defaults.
   std::set<std::string> fonts_with_defaults;
   UScriptCode browser_script = GetScriptOfBrowserLocale(locale);
+#if BUILDFLAG(IS_LINUX)
+  // browser: Windows' defaults in place of Linux's, for a Linux build
+  // presenting Windows.
+  const bool windows_font_defaults = blink::PresentsWindowsPlatform();
+  if (windows_font_defaults) {
+    RegisterWindowsFontDefaults(registry, browser_script, fonts_with_defaults);
+  }
+#endif
   for (FontDefault pref : kFontDefaults) {
+#if BUILDFLAG(IS_LINUX)
+    if (windows_font_defaults) {
+      break;
+    }
+#endif
 #if BUILDFLAG(IS_WIN)
     if (pref.pref_name == prefs::kWebKitFixedFontFamily) {
       if (ShouldUseAlternateDefaultFixedFont(

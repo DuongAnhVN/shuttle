@@ -541,6 +541,21 @@ class GPU_GLES2_EXPORT GLES2DecoderPassthroughImpl : public GLES2Decoder {
   // Mappings from client side IDs to service side IDs for shared objects
   raw_ptr<PassthroughResources> resources_ = nullptr;
 
+#if BUILDFLAG(IS_LINUX)
+  // browser: WEBGL_debug_shaders' translation as Chrome's Direct3D 11 back
+  // end gives it, in a Linux build presenting Windows
+  // (d3d11_shader_translation.h): what each WebGL shader was last compiled
+  // with, by client id, and its translation once asked for.
+  struct CompiledShader {
+    std::string source;
+    uint32_t extension_bits = 0;
+    std::optional<std::string> translation;
+  };
+  void RecordCompiledShader(GLuint shader);
+  const std::string& Direct3D11Translation(GLuint shader);
+  base::flat_map<GLuint, CompiledShader> compiled_shaders_;
+#endif
+
   // Mappings from client side IDs to service side IDs for per-context objects
   ClientServiceMap<GLuint, GLuint> framebuffer_id_map_;
   ClientServiceMap<GLuint, GLuint> transform_feedback_id_map_;

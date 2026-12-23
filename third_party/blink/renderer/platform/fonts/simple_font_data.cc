@@ -62,6 +62,12 @@
 #include "ui/gfx/geometry/skia_conversions.h"
 #include "v8/include/v8.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "third_party/blink/renderer/platform/fonts/linux/windows_gdi_advances.h"
+#include "third_party/blink/renderer/platform/fonts/linux/windows_vertical_metrics.h"
+#endif
+
 namespace blink {
 
 constexpr float kSmallCapsFontSizeMultiplier = 0.7f;
@@ -173,6 +179,17 @@ void SimpleFontData::PlatformInit(bool subpixel_ascent_descent,
   } else {
     line_gap = metrics.fLeading;
   }
+#if BUILDFLAG(IS_LINUX)
+  // browser: and the line gap DirectWrite gives, for a Linux build
+  // presenting Windows.
+  if (!metrics_override.line_gap_override && PresentsWindowsPlatform()) {
+    if (std::optional<WindowsVerticalMetrics> windows_metrics =
+            GetWindowsVerticalMetrics(*font_.getTypeface(),
+                                      platform_data_->size())) {
+      line_gap = windows_metrics->line_gap;
+    }
+  }
+#endif
   font_metrics_.SetLineGap(line_gap);
   font_metrics_.SetLineSpacing(lroundf(ascent) + lroundf(descent) +
                                lroundf(line_gap));
@@ -201,6 +218,14 @@ void SimpleFontData::PlatformInit(bool subpixel_ascent_descent,
 
 #endif
 
+#if BUILDFLAG(IS_LINUX)
+  // browser: DirectWrite gives no average character width, so Windows
+  // takes the width of 'x' below; a Linux build presenting Windows does
+  // too.
+  if (PresentsWindowsPlatform()) {
+    metrics.fAvgCharWidth = 0;
+  }
+#endif
 #if !BUILDFLAG(IS_APPLE)
   if (metrics.fAvgCharWidth) {
     avg_char_width_ = metrics.fAvgCharWidth;
@@ -498,6 +523,36 @@ const HanKerning::FontData& SimpleFontData::HanKerningData(
   return new_entry.data;
 }
 
+#if BUILDFLAG(IS_LINUX)
+namespace {
+
+// browser: DirectWrite reports a glyph's bounds as the whole pixels its
+// antialiased texture covers, the outline hinted vertically by the font's
+// own instructions; FreeType reports the box of the outline its light
+// autohinter made for drawing, whose snapped stems cross a pixel boundary
+// and add a pixel. A Linux build presenting Windows takes the bounds from
+// the outline hinted by the font's own instructions (FreeType's v40
+// interpreter: vertical only, as DirectWrite's natural modes), rounded out
+// as DirectWrite's texture bounds are; the glyphs are still drawn with the
+// light autohinter.
+SkFont InstructedOutlineFont(const SkFont& font) {
+  SkFont instructed(font);
+  instructed.setHinting(SkFontHinting::kNormal);
+  return instructed;
+}
+
+void RoundOutAsDirectWrite(SkRect* bounds) {
+  if (bounds->isEmpty()) {
+    return;
+  }
+  SkIRect whole;
+  bounds->roundOut(&whole);
+  bounds->set(whole);
+}
+
+}  // namespace
+#endif  // BUILDFLAG(IS_LINUX)
+
 gfx::RectF SimpleFontData::PlatformBoundsForGlyph(Glyph glyph) const {
   if (!platform_data_->size()) {
     return gfx::RectF();
@@ -506,6 +561,13 @@ gfx::RectF SimpleFontData::PlatformBoundsForGlyph(Glyph glyph) const {
   static_assert(sizeof(glyph) == 2, "Glyph id should not be truncated.");
 
   SkRect bounds;
+#if BUILDFLAG(IS_LINUX)
+  if (PresentsWindowsPlatform()) {
+    SkFontGetBoundsForGlyph(InstructedOutlineFont(font_), glyph, &bounds);
+    RoundOutAsDirectWrite(&bounds);
+    return gfx::SkRectToRectF(bounds);
+  }
+#endif
   SkFontGetBoundsForGlyph(font_, glyph, &bounds);
   return gfx::SkRectToRectF(bounds);
 }
@@ -545,6 +607,15 @@ void SimpleFontData::BoundsForGlyphs(const Vector<Glyph, 256>& glyphs,
   }
 
   DCHECK_EQ(bounds->size(), glyphs.size());
+#if BUILDFLAG(IS_LINUX)
+  if (PresentsWindowsPlatform()) {
+    SkFontGetBoundsForGlyphs(InstructedOutlineFont(font_), glyphs, *bounds);
+    for (SkRect& rect : *bounds) {
+      RoundOutAsDirectWrite(&rect);
+    }
+    return;
+  }
+#endif
   SkFontGetBoundsForGlyphs(font_, glyphs, *bounds);
 }
 
@@ -555,7 +626,12 @@ float SimpleFontData::WidthForGlyph(Glyph glyph) const {
 
   static_assert(sizeof(glyph) == 2, "Glyph id should not be truncated.");
 
+#if BUILDFLAG(IS_LINUX)
+  // browser: at the exact size, as DirectWrite's (windows_gdi_advances.h).
+  return SkFontGetWidthForGlyph(font_, glyph) * ExactAdvanceScale(font_);
+#else
   return SkFontGetWidthForGlyph(font_, glyph);
+#endif
 }
 
 inline float SimpleFontData::ZeroInlineSize() const {

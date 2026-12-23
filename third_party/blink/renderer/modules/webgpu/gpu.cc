@@ -47,6 +47,10 @@
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/renderer/platform/graphics/gpu/windows_gpu_profile.h"
+#endif
+
 namespace blink {
 
 namespace {
@@ -418,6 +422,13 @@ bool GPU::IsBlockedByPersona() const {
 }
 
 V8GPUTextureFormat GPU::getPreferredCanvasFormat() {
+#if BUILDFLAG(IS_LINUX)
+  // browser: Windows' answer in a Linux build presenting Windows
+  // (windows_gpu_profile.h); the format used inside stays Linux's.
+  if (PresentsWindowsGpu()) {
+    return FromDawnEnum(wgpu::TextureFormat::BGRA8Unorm);
+  }
+#endif
   return FromDawnEnum(GetPreferredCanvasFormat());
 }
 

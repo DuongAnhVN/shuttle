@@ -27,6 +27,13 @@
 #include "build/build_config.h"
 #include "third_party/blink/public/platform/linux/web_sandbox_support.h"
 #include "third_party/blink/public/platform/platform.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "skia/ext/font_utils.h"
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "third_party/blink/renderer/platform/fonts/font_face_creation_params.h"
+#include "third_party/blink/renderer/platform/fonts/win/font_fallback_win.h"
+#endif
 #include "third_party/blink/renderer/platform/fonts/font_fallback_priority.h"
 #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
 #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
@@ -70,6 +77,37 @@ const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
     UChar32 c,
     const SimpleFontData*,
     FontFallbackPriority fallback_priority) {
+#if BUILDFLAG(IS_LINUX)
+  // browser: a Linux build presenting Windows falls back as Windows does
+  // (font_cache_skia_win.cc): the specified font at standard style, then
+  // Blink's Windows table (font_fallback_win.cc), and only after them
+  // fontconfig, which sees the same Windows fonts as DirectWrite would.
+  if (PresentsWindowsPlatform()) {
+    if (!IsEmojiPresentationEmoji(fallback_priority) &&
+        (font_description.Style() == kItalicSlopeValue ||
+         font_description.Weight() >= kBoldWeightValue)) {
+      if (const SimpleFontData* font_data =
+              FallbackOnStandardFontStyle(font_description, c)) {
+        return font_data;
+      }
+    }
+    FontFallbackPriority priority = fallback_priority;
+    if (priority == FontFallbackPriority::kText && unicode::IsEmoji(c)) {
+      priority = FontFallbackPriority::kEmojiText;
+    }
+    UScriptCode script;
+    const AtomicString& family = GetFallbackFamily(
+        c, font_description.GenericFamily(), font_description.Locale(),
+        priority, *skia::DefaultFontMgr(), script);
+    if (!family.empty()) {
+      const FontPlatformData* data =
+          GetFontPlatformData(font_description, FontFaceCreationParams(family));
+      if (data && data->FontContainsCharacter(c)) {
+        return FontDataFromFontPlatformData(data);
+      }
+    }
+  }
+#endif  // BUILDFLAG(IS_LINUX)
   if (IsEmojiPresentationEmoji(fallback_priority)) {
     // FIXME crbug.com/591346: We're overriding the fallback character here
     // with the FAMILY emoji in the hope to find a suitable emoji font.

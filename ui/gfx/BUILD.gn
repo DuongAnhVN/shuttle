@@ -243,6 +243,11 @@ component("gfx") {
     deps += [ "//third_party/fontconfig" ]
   }
 
+  # browser: the Windows fonts of a Linux build presenting Windows.
+  if (is_linux) {
+    sources += [ "linux/fontconfig_font_files.h" ]
+  }
+
   if (is_apple) {
     sources += [ "font_render_params_mac.cc" ]
     frameworks = [ "IOSurface.framework" ]

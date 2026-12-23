@@ -127,6 +127,7 @@ struct BLINK_COMMON_EXPORT RendererPreferences {
   bool battery_status_fixed{false};
   bool font_allowlist_enabled{false};
   std::vector<std::string> font_allowlist;
+  std::string persona_os;
 
   ui::KeyboardCode autofill_shortcut_key_code = ui::VKEY_UNKNOWN;
   int autofill_shortcut_modifiers = 0;

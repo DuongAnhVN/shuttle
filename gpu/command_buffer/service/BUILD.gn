@@ -412,6 +412,15 @@ target(link_target_type, "gles2_sources") {
     "//ui/gl/init",
   ]
 
+  # browser: WEBGL_debug_shaders as Chrome's Direct3D 11 back end answers
+  # it, in a Linux build presenting Windows (linux-graphics).
+  if (is_linux) {
+    sources += [
+      "d3d11_shader_translation.cc",
+      "d3d11_shader_translation.h",
+    ]
+  }
+
   if (use_ozone) {
     sources += [
       "shared_image/gl_ozone_image_representation.cc",

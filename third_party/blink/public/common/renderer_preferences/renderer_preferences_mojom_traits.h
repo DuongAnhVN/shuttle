@@ -399,6 +399,11 @@ struct BLINK_COMMON_EXPORT
     return data.font_allowlist;
   }
 
+  static const std::string& persona_os(
+      const ::blink::RendererPreferences& data) {
+    return data.persona_os;
+  }
+
   static bool Read(blink::mojom::RendererPreferencesDataView,
                    ::blink::RendererPreferences* out);
 };

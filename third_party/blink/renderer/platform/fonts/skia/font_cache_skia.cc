@@ -61,6 +61,11 @@
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/core/SkTypeface.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+#endif
+
 #if BUILDFLAG(IS_MAC)
 #error This file should not be used by MacOS.
 #endif
@@ -95,6 +100,76 @@ const FontPlatformData* CreateFontPlatformDataForTypeface(
       font_description.TextRendering(), ResolvedFontFeatures(),
       font_description.Orientation());
 }
+
+#if BUILDFLAG(IS_LINUX)
+// browser: Windows resolves a family name that ends in a weight or a stretch
+// word ("Segoe UI Light", "Bahnschrift Condensed", "Sitka Small Semibold") as
+// the base family at that weight or stretch, with these tables
+// (font_cache_skia_win.cc); a Linux build presenting Windows does the same
+// for a name fontconfig has no family for.
+bool FamilyHasWeightSuffix(const AtomicString& family,
+                           AtomicString& adjusted_name,
+                           FontSelectionValue& variant_weight) {
+  struct FamilyWeightSuffix {
+    const char* suffix;
+    wtf_size_t length;
+    FontSelectionValue weight;
+  };
+  const static FamilyWeightSuffix kVariantForSuffix[] = {
+      {" thin", 5, FontSelectionValue(100)},
+      {" extralight", 11, FontSelectionValue(200)},
+      {" ultralight", 11, FontSelectionValue(200)},
+      {" light", 6, FontSelectionValue(300)},
+      {" regular", 8, FontSelectionValue(400)},
+      {" medium", 7, FontSelectionValue(500)},
+      {" demibold", 9, FontSelectionValue(600)},
+      {" semibold", 9, FontSelectionValue(600)},
+      {" extrabold", 10, FontSelectionValue(800)},
+      {" ultrabold", 10, FontSelectionValue(800)},
+      {" black", 6, FontSelectionValue(900)},
+      {" heavy", 6, FontSelectionValue(900)}};
+  for (const auto& entry : kVariantForSuffix) {
+    if (family.EndsWithIgnoringAsciiCase(entry.suffix)) {
+      StringView family_name(family);
+      family_name.remove_suffix(entry.length);
+      adjusted_name = AtomicString(family_name);
+      variant_weight = entry.weight;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FamilyHasStretchSuffix(const AtomicString& family,
+                            AtomicString& adjusted_name,
+                            FontSelectionValue& variant_stretch) {
+  struct FamilyStretchSuffix {
+    const char* suffix;
+    wtf_size_t length;
+    FontSelectionValue stretch;
+  };
+  const static FamilyStretchSuffix kVariantForSuffix[] = {
+      {" ultracondensed", 15, kUltraCondensedWidthValue},
+      {" extracondensed", 15, kExtraCondensedWidthValue},
+      {" condensed", 10, kCondensedWidthValue},
+      {" narrow", 7, kCondensedWidthValue},
+      {" semicondensed", 14, kSemiCondensedWidthValue},
+      {" semiexpanded", 13, kSemiExpandedWidthValue},
+      {" expanded", 9, kExpandedWidthValue},
+      {" extraexpanded", 14, kExtraExpandedWidthValue},
+      {" ultraexpanded", 14, kUltraExpandedWidthValue}};
+  for (const auto& entry : kVariantForSuffix) {
+    if (family.EndsWithIgnoringAsciiCase(entry.suffix)) {
+      StringView family_name(family);
+      family_name.remove_suffix(entry.length);
+      adjusted_name = AtomicString(family_name);
+      variant_stretch = entry.stretch;
+      return true;
+    }
+  }
+  return false;
+}
+#endif  // BUILDFLAG(IS_LINUX)
 }  // namespace
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
@@ -337,6 +412,32 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
   } else {
     typeface = CreateTypeface(font_description, creation_params, name);
   }
+#if BUILDFLAG(IS_LINUX)
+  // browser: see FamilyHasWeightSuffix().
+  if (!typeface && PresentsWindowsPlatform() &&
+      creation_params.CreationType() == kCreateFontByFamily &&
+      alternate_name != AlternateFontName::kLocalUniqueFace &&
+      alternate_name != AlternateFontName::kLastResort) {
+    AtomicString adjusted_name;
+    FontSelectionValue variant_weight;
+    FontSelectionValue variant_stretch;
+    if (FamilyHasWeightSuffix(creation_params.Family(), adjusted_name,
+                              variant_weight)) {
+      FontFaceCreationParams adjusted_params(adjusted_name);
+      FontDescription adjusted_font_description = font_description;
+      adjusted_font_description.SetWeight(variant_weight);
+      typeface =
+          CreateTypeface(adjusted_font_description, adjusted_params, name);
+    } else if (FamilyHasStretchSuffix(creation_params.Family(), adjusted_name,
+                                      variant_stretch)) {
+      FontFaceCreationParams adjusted_params(adjusted_name);
+      FontDescription adjusted_font_description = font_description;
+      adjusted_font_description.SetStretch(variant_stretch);
+      typeface =
+          CreateTypeface(adjusted_font_description, adjusted_params, name);
+    }
+  }
+#endif  // BUILDFLAG(IS_LINUX)
 #else
   typeface = CreateTypeface(font_description, creation_params, name);
 #endif

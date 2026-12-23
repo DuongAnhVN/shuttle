@@ -11,6 +11,7 @@
 #include "base/feature_list.h"
 #include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
+#include "build/build_config.h"
 #include "gpu/command_buffer/client/gles2_interface.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/platform/web_graphics_context_3d_provider.h"
@@ -106,6 +107,10 @@
       .type = type,                                        \
   };                                                       \
   GetCurrentUnpackState(params)
+
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/renderer/platform/graphics/gpu/windows_gpu_profile.h"
+#endif
 
 namespace blink {
 
@@ -5058,6 +5063,12 @@ ScriptValue WebGL2RenderingContextBase::GetInt64Parameter(
   GLint64 value = 0;
   if (!isContextLost())
     ContextGL()->GetInteger64v(pname, &value);
+#if BUILDFLAG(IS_LINUX)
+  // browser: see windows_gpu_profile.h.
+  if (std::optional<int64_t> windows = WindowsGpuIntParameter(pname)) {
+    value = *windows;
+  }
+#endif
   return WebGLAny(script_state, value);
 }
 

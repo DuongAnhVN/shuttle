@@ -1056,6 +1056,9 @@ NOINLINE void WorkerGlobalScope::InitializeURL(const KURL& url) {
   DCHECK(url.IsValid());
   if (IsSharedWorkerGlobalScope() || IsServiceWorkerGlobalScope()) {
     const RendererPreferences& prefs = GetRendererPreferences();
+    if (!prefs.persona_os.empty()) {
+      FontCache::SetPersonaWindowsMode(prefs.persona_os == "windows");
+    }
     if (!prefs.timezone_override.empty() || !prefs.locale_override.empty()) {
       TimeZoneController::UpdatePersonaIntlScope(
           this, String::FromUtf8(prefs.timezone_override),

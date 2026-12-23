@@ -175,6 +175,10 @@
 #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
 #include "ui/gfx/geometry/size.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/renderer/platform/graphics/gpu/windows_gpu_profile.h"
+#endif
+
 
 // Populates parameters from texImage2D except for border, width, height, and
 // depth (which are not present for all texImage2D functions).
@@ -3972,6 +3976,11 @@ bool WebGLRenderingContextBase::ExtensionSupportedAndAllowed(
     return false;
   if (disabled_extensions_.Contains(String(tracker->ExtensionName())))
     return false;
+#if BUILDFLAG(IS_LINUX)
+  if (WindowsGpuHidesExtension(tracker->ExtensionName())) {
+    return false;
+  }
+#endif
   if (const RendererPreferences* prefs =
           PersonaRendererPreferences(Host()->GetTopExecutionContext());
       prefs && prefs->webgl_limits_normalized) {
@@ -4354,6 +4363,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
               script_state,
               String::FromUtf8(prefs->webgl_unmasked_renderer_override));
         }
+#if BUILDFLAG(IS_LINUX)
+        if (PresentsWindowsGpu()) {
+          return WebGLAny(script_state, String(kWindowsGpuRenderer));
+        }
+#endif
         return WebGLAny(script_state,
                         String(ContextGL()->GetString(GL_RENDERER)));
       }
@@ -4372,6 +4386,11 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
               script_state,
               String::FromUtf8(prefs->webgl_unmasked_vendor_override));
         }
+#if BUILDFLAG(IS_LINUX)
+        if (PresentsWindowsGpu()) {
+          return WebGLAny(script_state, String(kWindowsGpuVendor));
+        }
+#endif
         return WebGLAny(script_state,
                         String(ContextGL()->GetString(GL_VENDOR)));
       }
@@ -4673,6 +4692,18 @@ WebGLShaderPrecisionFormat* WebGLRenderingContextBase::getShaderPrecisionFormat(
   GLint precision = 0;
   ContextGL()->GetShaderPrecisionFormat(shader_type, precision_type, range,
                                         &precision);
+#if BUILDFLAG(IS_LINUX)
+  // browser: Direct3D 11's in a Linux build presenting Windows
+  // (windows_gpu_profile.h).
+  std::array<int32_t, 2> windows_range;
+  int32_t windows_precision;
+  if (WindowsGpuPrecisionFormat(precision_type, windows_range,
+                                windows_precision)) {
+    range[0] = windows_range[0];
+    range[1] = windows_range[1];
+    precision = windows_precision;
+  }
+#endif
   return MakeGarbageCollected<WebGLShaderPrecisionFormat>(range[0], range[1],
                                                           precision);
 }
@@ -8175,6 +8206,12 @@ ScriptValue WebGLRenderingContextBase::GetFloatParameter(
   GLfloat value = 0;
   if (!isContextLost()) {
     ContextGL()->GetFloatv(pname, &value);
+#if BUILDFLAG(IS_LINUX)
+    // browser: see windows_gpu_profile.h.
+    if (std::optional<float> windows = WindowsGpuFloatParameter(pname)) {
+      value = *windows;
+    }
+#endif
   }
   return WebGLAny(script_state, value);
 }
@@ -8185,6 +8222,11 @@ ScriptValue WebGLRenderingContextBase::GetIntParameter(
   GLint value = 0;
   if (!isContextLost()) {
     ContextGL()->GetIntegerv(pname, &value);
+#if BUILDFLAG(IS_LINUX)
+    if (std::optional<int64_t> windows = WindowsGpuIntParameter(pname)) {
+      value = static_cast<GLint>(*windows);
+    }
+#endif
     if (const RendererPreferences* prefs =
             PersonaRendererPreferences(ExecutionContext::From(script_state));
         prefs && prefs->webgl_limits_normalized) {
@@ -8239,6 +8281,12 @@ ScriptValue WebGLRenderingContextBase::GetInt64Parameter(
   GLint64 value = 0;
   if (!isContextLost())
     ContextGL()->GetInteger64v(pname, &value);
+#if BUILDFLAG(IS_LINUX)
+  // browser: see windows_gpu_profile.h.
+  if (std::optional<int64_t> windows = WindowsGpuIntParameter(pname)) {
+    value = *windows;
+  }
+#endif
   return WebGLAny(script_state, value);
 }
 
@@ -8257,6 +8305,14 @@ ScriptValue WebGLRenderingContextBase::GetWebGLFloatArrayParameter(
   std::array<GLfloat, 4> value = {0};
   if (!isContextLost())
     ContextGL()->GetFloatv(pname, value.data());
+#if BUILDFLAG(IS_LINUX)
+  // browser: see windows_gpu_profile.h.
+  if (std::optional<std::array<float, 2>> windows =
+          WindowsGpuFloatPairParameter(pname)) {
+    value[0] = (*windows)[0];
+    value[1] = (*windows)[1];
+  }
+#endif
   unsigned length = 0;
   switch (pname) {
     case GL_ALIASED_POINT_SIZE_RANGE:
@@ -8281,6 +8337,14 @@ ScriptValue WebGLRenderingContextBase::GetWebGLIntArrayParameter(
   std::array<GLint, 4> value = {0};
   if (!isContextLost())
     ContextGL()->GetIntegerv(pname, value.data());
+#if BUILDFLAG(IS_LINUX)
+  // browser: see windows_gpu_profile.h.
+  if (std::optional<std::array<int32_t, 2>> windows =
+          WindowsGpuIntPairParameter(pname)) {
+    value[0] = (*windows)[0];
+    value[1] = (*windows)[1];
+  }
+#endif
   unsigned length = 0;
   switch (pname) {
     case GL_MAX_VIEWPORT_DIMS:

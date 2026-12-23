@@ -39,6 +39,11 @@
 #include "third_party/skia/include/core/SkFontMetrics.h"
 #include "third_party/skia/include/core/SkTypeface.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "third_party/blink/renderer/platform/fonts/linux/windows_vertical_metrics.h"
+#endif
+
 namespace blink {
 
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
@@ -65,6 +70,18 @@ void FontMetrics::AscentDescentWithHacks(
     metrics.fAscent = -platform_data.size() * ascent_override.value();
   if (descent_override)
     metrics.fDescent = platform_data.size() * descent_override.value();
+
+#if BUILDFLAG(IS_LINUX)
+  // browser: a Linux build presenting Windows takes ascent and descent as
+  // DirectWrite gives them.
+  if (!ascent_override && !descent_override && PresentsWindowsPlatform()) {
+    if (std::optional<WindowsVerticalMetrics> windows_metrics =
+            GetWindowsVerticalMetrics(*face, platform_data.size())) {
+      metrics.fAscent = -windows_metrics->ascent;
+      metrics.fDescent = windows_metrics->descent;
+    }
+  }
+#endif
 
   int vdmx_ascent = 0, vdmx_descent = 0;
   bool is_vdmx_valid = false;

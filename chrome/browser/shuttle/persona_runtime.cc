@@ -27,6 +27,10 @@
 #include "third_party/icu/source/common/unicode/unistr.h"
 #include "third_party/icu/source/i18n/unicode/timezone.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "ui/gfx/linux/fontconfig_font_files.h"
+#endif
+
 namespace shuttle {
 
 namespace {
@@ -157,6 +161,7 @@ void ApplyPersonaToRendererPrefs(const FingerprintPersona& persona,
   // workers follow.
   prefs->timezone_override = persona.timezone;
   prefs->locale_override = persona.locale;
+  prefs->persona_os = persona.os;
   // Optional: both strings or neither (CheckFingerprintPersona), so the
   // renderer never reports a half persona GPU. Always assigned, so a persona
   // without them clears the previous one's.
@@ -209,8 +214,28 @@ void ApplyPersonaToRendererPrefs(const FingerprintPersona& persona,
     prefs->font_allowlist_enabled = true;
     prefs->font_allowlist = persona.protection.fonts.families;
   } else {
+#if BUILDFLAG(IS_LINUX)
+    const auto& win_fonts = gfx::GetShuttleWindowsFontFamilies();
+    if (persona.os == "windows" && !win_fonts.empty()) {
+      prefs->font_allowlist_enabled = true;
+      prefs->font_allowlist = win_fonts;
+    } else if (persona.os == "linux" && !win_fonts.empty()) {
+      const auto& linux_fonts = gfx::GetShuttleLinuxFontFamilies();
+      if (!linux_fonts.empty()) {
+        prefs->font_allowlist_enabled = true;
+        prefs->font_allowlist = linux_fonts;
+      } else {
+        prefs->font_allowlist_enabled = false;
+        prefs->font_allowlist.clear();
+      }
+    } else {
+      prefs->font_allowlist_enabled = false;
+      prefs->font_allowlist.clear();
+    }
+#else
     prefs->font_allowlist_enabled = false;
     prefs->font_allowlist.clear();
+#endif
   }
 }
 
@@ -225,6 +250,7 @@ void ClearPersonaFromRendererPrefs(blink::RendererPreferences* prefs) {
   prefs->device_pixel_ratio_override = 0;
   prefs->timezone_override.clear();
   prefs->locale_override.clear();
+  prefs->persona_os.clear();
   prefs->webgl_unmasked_vendor_override.clear();
   prefs->webgl_unmasked_renderer_override.clear();
   prefs->webgpu_blocked = false;

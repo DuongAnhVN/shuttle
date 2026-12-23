@@ -74,6 +74,11 @@
 #include "third_party/blink/renderer/platform/wtf/wtf.h"
 #include "ui/gfx/font_list.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "third_party/skia/include/ports/SkTypeface_fontations.h"
+#endif
+
 #if BUILDFLAG(IS_WIN)
 #include "third_party/skia/include/ports/SkTypeface_win.h"
 #endif
@@ -90,6 +95,23 @@ extern const char kNotoColorEmojiCompat[] = "Noto Color Emoji Compat";
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
 float FontCache::device_scale_factor_ = 1.0;
 #endif
+
+#if BUILDFLAG(IS_LINUX)
+namespace {
+
+// browser: a Linux build presenting Windows has Skia's Fontations port draw
+// text as DirectWrite's natural mode does (SkTypeface_fontations.h). Asked
+// once per process, from the first FontCache made in it.
+void SetWindowsNaturalModeAsWindows() {
+  static const bool done = [] {
+    SkTypeface_Fontations_SetWindowsNaturalMode(PresentsWindowsPlatform());
+    return true;
+  }();
+  (void)done;
+}
+
+}  // namespace
+#endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_WIN)
 bool FontCache::antialiased_text_enabled_ = false;
@@ -123,7 +145,11 @@ FontCache& FontCache::Get() {
   return FontGlobalContext::GetFontCache();
 }
 
-FontCache::FontCache() = default;
+FontCache::FontCache() {
+#if BUILDFLAG(IS_LINUX)
+  SetWindowsNaturalModeAsWindows();
+#endif
+}
 
 FontCache::~FontCache() = default;
 
@@ -220,6 +246,14 @@ void FontCache::SetPersonaFontAllowlist(
       }
     }
   }
+}
+
+// static
+void FontCache::SetPersonaWindowsMode(bool is_windows) {
+  SetPresentsWindowsPlatform(is_windows);
+#if BUILDFLAG(IS_LINUX)
+  SkTypeface_Fontations_SetWindowsNaturalMode(is_windows);
+#endif
 }
 
 // static

@@ -764,9 +764,14 @@ void Page::SetRendererPreferences(const RendererPreferences& prefs) {
       renderer_preferences_.font_allowlist_enabled !=
           prefs.font_allowlist_enabled ||
       renderer_preferences_.font_allowlist != prefs.font_allowlist;
+  const bool persona_os_changed =
+      renderer_preferences_.persona_os != prefs.persona_os;
   renderer_preferences_ = prefs;
   if (persona_intl_changed) {
     ApplyPersonaIntlOverrides(/*page_is_going_away=*/false);
+  }
+  if (persona_os_changed) {
+    FontCache::SetPersonaWindowsMode(prefs.persona_os == "windows");
   }
   if (font_allowlist_changed) {
     FontCache::SetPersonaFontAllowlist(prefs.font_allowlist_enabled,

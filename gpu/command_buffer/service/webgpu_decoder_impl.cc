@@ -54,6 +54,10 @@
 #include "gpu/config/gpu_finch_features.h"
 #include "gpu/config/gpu_preferences.h"
 #include "gpu/config/webgpu_blocklist_impl.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "base/command_line.h"
+#endif
 #include "gpu/webgpu/callback.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/dawn/include/dawn/native/DawnNative.h"
@@ -79,6 +83,19 @@
 
 namespace gpu {
 namespace webgpu {
+
+namespace {
+
+// browser: whether this GPU process serves a Linux build presenting Windows
+// (blink::PresentsWindowsPlatform(), which gpu/ cannot reach): a GPU-less
+// server then offers the SwiftShader adapter, which pages see as a Windows
+// machine's GPU (Blink's gpu_adapter.cc), without --enable-unsafe-webgpu
+// and its developer features.
+bool PresentsWindowsWebGpu() {
+  return false;
+}
+
+}  // namespace
 
 namespace {
 
@@ -1689,7 +1706,7 @@ wgpu::Adapter WebGPUDecoderImpl::CreatePreferredAdapter(
   // The fallback adapter is SwiftShader, which is only allowed with
   // --enable-unsafe-webgpu. Don't make Dawn load it otherwise.
   const bool allow_fallback_adapter =
-      safety_level_ == webgpu::SafetyLevel::kUnsafe;
+      safety_level_ == webgpu::SafetyLevel::kUnsafe || PresentsWindowsWebGpu();
   if (force_fallback && !allow_fallback_adapter) {
     return nullptr;
   }
@@ -1837,7 +1854,12 @@ wgpu::Adapter WebGPUDecoderImpl::CreatePreferredAdapter(
     wgpu::AdapterInfo adapter_info = {};
     adapter.GetInfo(&adapter_info);
 
-    if (use_blocklist() && IsWebGPUAdapterBlocklisted(adapter).blocked) {
+    // browser: in a Linux build presenting Windows, the CPU adapter
+    // (SwiftShader) passes the blocklist; see PresentsWindowsWebGpu().
+    if (use_blocklist() &&
+        !(PresentsWindowsWebGpu() &&
+          adapter_info.adapterType == wgpu::AdapterType::CPU) &&
+        IsWebGPUAdapterBlocklisted(adapter).blocked) {
       return false;
     }
 

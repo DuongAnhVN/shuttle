@@ -1798,6 +1798,26 @@ component("platform") {
     ]
   }
 
+  # browser: Windows' fallback table for a Linux build presenting Windows.
+  if (is_linux) {
+    sources += [
+      "fonts/linux/windows_gdi_advances.cc",
+      "fonts/linux/windows_gdi_advances.h",
+      "fonts/linux/windows_vertical_metrics.cc",
+      "fonts/linux/windows_vertical_metrics.h",
+      "fonts/win/font_fallback_win.cc",
+      "fonts/win/font_fallback_win.h",
+    ]
+  }
+
+  # browser: the Windows GPU profile of a Linux build presenting Windows.
+  if (is_linux) {
+    sources += [
+      "graphics/gpu/windows_gpu_profile.cc",
+      "graphics/gpu/windows_gpu_profile.h",
+    ]
+  }
+
   if (is_win) {
     sources += [
       "fonts/win/dwrite_font_format_support.cc",

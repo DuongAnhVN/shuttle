@@ -41,6 +41,7 @@
 #include "base/containers/span.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/numerics/safe_conversions.h"
 #include "build/build_config.h"
 #include "third_party/blink/renderer/platform/fonts/font_cache.h"
 #include "third_party/blink/renderer/platform/fonts/font_global_context.h"
@@ -303,6 +304,18 @@ static unsigned int HarfBuzzGetNominalGlyphs(
   return done;
 }
 
+// browser: whether the advances keep their fractions; not where a Linux
+// build presenting Windows rounds them as Windows does
+// (fonts/linux/windows_gdi_advances.h).
+static bool AdvancesAreSubpixel(HarfBuzzFontData* hb_font_data) {
+#if BUILDFLAG(IS_LINUX)
+  if (hb_font_data->MeasuresWholePixelsAsWindows()) {
+    return false;
+  }
+#endif
+  return hb_font_data->font_.isSubpixel();
+}
+
 static hb_position_t HarfBuzzGetGlyphHorizontalAdvance(hb_font_t* hb_font,
                                                        void* font_data,
                                                        hb_codepoint_t glyph,
@@ -311,8 +324,15 @@ static hb_position_t HarfBuzzGetGlyphHorizontalAdvance(hb_font_t* hb_font,
       reinterpret_cast<HarfBuzzFontData*>(font_data);
   hb_position_t advance = 0;
   SkFontGetGlyphWidthForHarfBuzz(hb_font_data->EnsureStrikeRef(),
-                                 hb_font_data->font_.isSubpixel(), glyph,
+                                 AdvancesAreSubpixel(hb_font_data), glyph,
                                  &advance);
+#if BUILDFLAG(IS_LINUX)
+  // browser: at the exact size, as DirectWrite's (windows_gdi_advances.h).
+  const float exact = ExactAdvanceScale(hb_font_data->font_);
+  if (exact != 1.0f) {
+    advance = base::ClampRound<hb_position_t>(advance * exact);
+  }
+#endif
   return advance;
 }
 
@@ -330,8 +350,21 @@ static void HarfBuzzGetGlyphHorizontalAdvances(
   CHECK_EQ(glyph_stride % 4, 0u);
   CHECK_EQ(advance_stride % 4, 0u);
   SkFontGetGlyphWidthForHarfBuzz(
-      hb_font_data->EnsureStrikeRef(), hb_font_data->font_.isSubpixel(), count,
+      hb_font_data->EnsureStrikeRef(), AdvancesAreSubpixel(hb_font_data), count,
       first_glyph, glyph_stride / 4, first_advance, advance_stride / 4);
+#if BUILDFLAG(IS_LINUX)
+  // browser: at the exact size, as DirectWrite's (windows_gdi_advances.h).
+  const float exact = ExactAdvanceScale(hb_font_data->font_);
+  if (exact != 1.0f) {
+    hb_position_t* advance = first_advance;
+    for (unsigned i = 0; i < count; ++i) {
+      *advance = base::ClampRound<hb_position_t>(*advance * exact);
+      // SAFETY: HarfBuzz sizes the advance buffer for `count` entries at
+      // this stride, as for SkFontGetGlyphWidthForHarfBuzz above.
+      UNSAFE_BUFFERS(advance += advance_stride / 4);
+    }
+  }
+#endif
 }
 
 static hb_bool_t HarfBuzzGetGlyphVerticalOrigin(hb_font_t* hb_font,

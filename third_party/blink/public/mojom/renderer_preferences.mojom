@@ -284,4 +284,5 @@ struct RendererPreferences {
   bool battery_status_fixed = false;
   bool font_allowlist_enabled = false;
   array<string> font_allowlist;
+  string persona_os;
 };

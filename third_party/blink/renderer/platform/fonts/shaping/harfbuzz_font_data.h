@@ -7,14 +7,20 @@
 
 #include <hb-cplusplus.hh>
 #include <memory>
+#include <optional>
 
 #include "base/check_op.h"
+#include "build/build_config.h"
 #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
 #include "third_party/blink/renderer/platform/fonts/opentype/open_type_vertical_data.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/variation_selector_mode.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkStrikeRef.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/renderer/platform/fonts/linux/windows_gdi_advances.h"
+#endif
 
 struct hb_font_t;
 
@@ -57,6 +63,11 @@ struct HarfBuzzFontData final : public GarbageCollected<HarfBuzzFontData> {
     if (strike_ref_ && font_ != new_font) {
       strike_ref_ = SkStrikeRef();
     }
+#if BUILDFLAG(IS_LINUX)
+    if (font_ != new_font) {
+      whole_pixel_advances_.reset();
+    }
+#endif
     font_ = std::move(new_font);
 
     if (vertical_layout == HarfBuzzFace::kPrepareForVerticalLayout)
@@ -103,6 +114,17 @@ struct HarfBuzzFontData final : public GarbageCollected<HarfBuzzFontData> {
     return vertical_data_.Get();
   }
 
+#if BUILDFLAG(IS_LINUX)
+  // browser: whether Windows measures `font_` in whole pixels
+  // (fonts/linux/windows_gdi_advances.h), asked once per font.
+  bool MeasuresWholePixelsAsWindows() {
+    if (!whole_pixel_advances_.has_value()) {
+      whole_pixel_advances_ = WindowsMeasuresWholePixels(font_);
+    }
+    return *whole_pixel_advances_;
+  }
+#endif
+
   VariationSelectorMode GetVariationSelectorMode() const {
     return variation_selector_mode_;
   }
@@ -115,6 +137,10 @@ struct HarfBuzzFontData final : public GarbageCollected<HarfBuzzFontData> {
   // Lazily-populated cached strike for the HarfBuzz advance callbacks; reset
   // when `font_` changes. See `UpdateFallbackMetricsAndScale`.
   SkStrikeRef strike_ref_;
+#if BUILDFLAG(IS_LINUX)
+  // Reset with `font_`. See `MeasuresWholePixelsAsWindows`.
+  std::optional<bool> whole_pixel_advances_;
+#endif
 
   // Capture these scaled fallback metrics from FontPlatformData so that a
   // OpenTypeVerticalData object can be constructed from them when needed.

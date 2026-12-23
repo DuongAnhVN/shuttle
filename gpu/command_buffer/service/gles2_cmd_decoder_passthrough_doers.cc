@@ -41,6 +41,12 @@
 #include "ui/gl/gl_version_info.h"
 #include "ui/gl/scoped_make_current.h"
 
+#if BUILDFLAG(IS_LINUX)
+#include "base/no_destructor.h"
+#include "base/numerics/safe_conversions.h"
+#include "gpu/command_buffer/service/d3d11_shader_translation.h"
+#endif
+
 namespace gpu {
 namespace gles2 {
 
@@ -729,8 +735,66 @@ error::Error GLES2DecoderPassthroughImpl::DoColorMaskiOES(GLuint buf,
 
 error::Error GLES2DecoderPassthroughImpl::DoCompileShader(GLuint shader) {
   api()->glCompileShaderFn(GetShaderServiceID(shader, resources_));
+#if BUILDFLAG(IS_LINUX)
+  if (feature_info_->IsWebGLContext() && PresentsWindowsShaderTranslation()) {
+    RecordCompiledShader(shader);
+  }
+#endif
   return error::kNoError;
 }
+
+#if BUILDFLAG(IS_LINUX)
+// browser: what |shader| was compiled with: its source and the extensions
+// the page had enabled (the translation is made from these, as ANGLE on
+// Windows translates at compile time).
+void GLES2DecoderPassthroughImpl::RecordCompiledShader(GLuint shader) {
+  const GLuint service_id = GetShaderServiceID(shader, resources_);
+  if (!service_id) {
+    return;
+  }
+  GLint source_length = 0;
+  api()->glGetShaderivFn(service_id, GL_SHADER_SOURCE_LENGTH, &source_length);
+  CompiledShader& compiled = compiled_shaders_[shader];
+  compiled.source.clear();
+  if (source_length > 0) {
+    std::vector<char> buffer(source_length, 0);
+    GLsizei length = 0;
+    api()->glGetShaderSourceFn(service_id, source_length, &length,
+                               buffer.data());
+    compiled.source.assign(buffer.data(), length);
+  }
+  const char* extensions =
+      reinterpret_cast<const char*>(api()->glGetStringFn(GL_EXTENSIONS));
+  compiled.extension_bits = ShaderExtensionBits(
+      feature_info_->IsWebGL2OrES3Context(), extensions ? extensions : "");
+  compiled.translation.reset();
+}
+
+// browser: |shader|'s Direct3D 11 translation, made once per compile; empty
+// when it was not compiled or did not compile.
+const std::string& GLES2DecoderPassthroughImpl::Direct3D11Translation(
+    GLuint shader) {
+  static const base::NoDestructor<std::string> kNone;
+  auto it = compiled_shaders_.find(shader);
+  if (it == compiled_shaders_.end()) {
+    return *kNone;
+  }
+  CompiledShader& compiled = it->second;
+  if (!compiled.translation) {
+    const GLuint service_id = GetShaderServiceID(shader, resources_);
+    GLint compile_status = GL_FALSE;
+    GLint type = 0;
+    api()->glGetShaderivFn(service_id, GL_COMPILE_STATUS, &compile_status);
+    api()->glGetShaderivFn(service_id, GL_SHADER_TYPE, &type);
+    compiled.translation =
+        compile_status
+            ? TranslateAsDirect3D11(type, feature_info_->IsWebGL2OrES3Context(),
+                                    compiled.source, compiled.extension_bits)
+            : std::string();
+  }
+  return *compiled.translation;
+}
+#endif
 
 error::Error GLES2DecoderPassthroughImpl::DoCompressedTexImage2D(
     GLenum target,
@@ -1048,6 +1112,9 @@ error::Error GLES2DecoderPassthroughImpl::DoDeleteSync(GLuint sync) {
 }
 
 error::Error GLES2DecoderPassthroughImpl::DoDeleteShader(GLuint shader) {
+#if BUILDFLAG(IS_LINUX)
+  compiled_shaders_.erase(shader);
+#endif
   return DeleteHelper(
       shader, &resources_->shader_id_map,
       [this](GLuint shader) { api()->glDeleteShaderFn(shader); });
@@ -1745,6 +1812,23 @@ error::Error GLES2DecoderPassthroughImpl::DoGetShaderiv(GLuint shader,
                                                         GLsizei bufsize,
                                                         GLsizei* length,
                                                         GLint* params) {
+#if BUILDFLAG(IS_LINUX)
+  // browser: the length of the translation getTranslatedShaderSource()
+  // returns (Blink sizes its buffer from it), with its terminating null,
+  // as ANGLE counts it.
+  if (pname == GL_TRANSLATED_SHADER_SOURCE_LENGTH_ANGLE && bufsize >= 1 &&
+      feature_info_->IsWebGLContext() && PresentsWindowsShaderTranslation() &&
+      compiled_shaders_.contains(shader)) {
+    const std::string& translation = Direct3D11Translation(shader);
+    *params = translation.empty()
+                  ? 0
+                  : base::checked_cast<GLint>(translation.size() + 1);
+    if (length) {
+      *length = 1;
+    }
+    return error::kNoError;
+  }
+#endif
   api()->glGetShaderivRobustANGLEFn(GetShaderServiceID(shader, resources_),
                                     pname, bufsize, length, params);
   return error::kNoError;
@@ -4374,6 +4458,18 @@ error::Error GLES2DecoderPassthroughImpl::DoGetTranslatedShaderSourceANGLE(
     std::string* source) {
   CheckErrorCallbackState();
   GLuint service_id = GetShaderServiceID(shader, resources_);
+#if BUILDFLAG(IS_LINUX)
+  // browser: a WebGL shader's translation as Chrome's Direct3D 11 back end
+  // gives it, in a Linux build presenting Windows
+  // (d3d11_shader_translation.h).
+  // A shader never compiled, or unknown, is the host's to answer ("", or
+  // GL_INVALID_VALUE).
+  if (feature_info_->IsWebGLContext() && PresentsWindowsShaderTranslation() &&
+      compiled_shaders_.contains(shader)) {
+    *source = Direct3D11Translation(shader);
+    return error::kNoError;
+  }
+#endif
   GLint translated_source_length = 0;
   api()->glGetShaderivFn(service_id, GL_TRANSLATED_SHADER_SOURCE_LENGTH_ANGLE,
                          &translated_source_length);

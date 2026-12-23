@@ -143,6 +143,11 @@
 #include "content/common/android/sync_compositor_statics.h"
 #endif
 
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+#include "ui/gl/gl_implementation.h"
+#endif
+
 using blink::Platform;
 using blink::WebAudioDevice;
 using blink::WebAudioLatencyHint;
@@ -749,6 +754,24 @@ void RendererBlinkPlatformImpl::CollectWebGLContextInfo(
   gl_info->using_gpu_compositing = !IsGpuCompositingDisabled();
   gl_info->using_passthrough_command_decoder = gpu_info.passthrough_cmd_decoder;
   gl_info->angle_implementation = gpu_info.gl_implementation_parts.angle;
+#if BUILDFLAG(IS_LINUX)
+  // browser: with GL disabled (no usable GPU), Chrome on Windows names no
+  // device and "Disabled" GL strings in a WebGL creation error
+  // (gpu_info_collector.cc). Linux names the host's PCI display device, a
+  // server's board graphics or a cloud machine's virtual adapter, and no GL
+  // strings. A Linux build presenting Windows answers as Windows does.
+  if (blink::PresentsWindowsPlatform() &&
+      gpu_info.gl_implementation_parts.gl == gl::kGLImplementationDisabled) {
+    gl_info->vendor_id = 0;
+    gl_info->device_id = 0;
+    gl_info->vendor_info = blink::WebString::FromUtf8("Disabled");
+    gl_info->renderer_info = blink::WebString::FromUtf8("Disabled");
+    gl_info->driver_version = blink::WebString();
+    // A container runs the browser with --no-sandbox; Chrome on Windows
+    // writes "Sandboxed = yes".
+    gl_info->sandboxed = true;
+  }
+#endif
 }
 
 std::unique_ptr<blink::WebGraphicsContext3DProvider>

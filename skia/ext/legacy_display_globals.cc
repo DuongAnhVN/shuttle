@@ -9,6 +9,7 @@
 #include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/synchronization/lock.h"
+#include "build/build_config.h"
 #include "skia/ext/switches.h"
 #include "ui/base/ui_base_features.h"
 
@@ -30,6 +31,20 @@ base::Lock& GetLock() {
 void GetContrastAndGammaValuesFromCommandLine(float& out_contrast,
                                               float& out_gamma) {
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+#if BUILDFLAG(IS_LINUX)
+  // browser: a Linux build presenting Windows (components/browser's
+  // --use-chromium-defaults turns it off; blink::PresentsWindowsPlatform()
+  // is out of reach here) blits text with Windows' gamma and contrast
+  // (skia/BUILD.gn: sRGB and 1.0), not Linux's 1.2 and 0.2, so the Windows
+  // fonts it ships are not drawn the way anti-detect products on Linux draw
+  // them. The switches below still override, as on Windows.
+  static const bool presents_windows =
+      !command_line->HasSwitch("use-chromium-defaults");
+  if (presents_windows) {
+    out_contrast = 1.0f;
+    out_gamma = 0.0f;  // SK_GAMMA_SRGB
+  }
+#endif  // BUILDFLAG(IS_LINUX)
   std::string contrast_string =
       command_line->GetSwitchValueASCII(switches::kTextContrast);
   double contrast_double;
