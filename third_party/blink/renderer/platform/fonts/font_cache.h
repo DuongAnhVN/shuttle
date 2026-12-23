@@ -217,6 +217,7 @@ class PLATFORM_EXPORT FontCache final {
   // Shuttle: optional per-profile font family allowlist.
   static void SetPersonaFontAllowlist(bool enabled,
                                       const std::vector<std::string>& families);
+  static void SetPersonaOsMode(const std::string& os);
   static void SetPersonaWindowsMode(bool is_windows);
   static bool IsPersonaFontAllowlistEnabled();
   static bool IsFontFamilyAllowedByPersona(const AtomicString& family);

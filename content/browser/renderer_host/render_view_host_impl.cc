@@ -87,6 +87,7 @@
 #include "services/network/public/cpp/features.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/user_agent/presents_macos_platform.h"
 #include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/mojom/page/prerender_page_param.mojom.h"
@@ -280,6 +281,8 @@ void RenderViewHostImpl::GetPlatformSpecificPrefs(
     // the message font its NONCLIENTMETRICS names.
     if (blink::PresentsWindowsPlatform()) {
       prefs->system_font_family_name = "Segoe UI";
+    } else if (blink::PresentsMacosPlatform()) {
+      prefs->system_font_family_name = "Helvetica Neue";
     }
 #endif
   }

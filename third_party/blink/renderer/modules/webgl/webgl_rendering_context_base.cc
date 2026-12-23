@@ -4367,6 +4367,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
         if (PresentsWindowsGpu()) {
           return WebGLAny(script_state, String(kWindowsGpuRenderer));
         }
+        if (PresentsMacosGpu()) {
+          return WebGLAny(script_state, String(kMacosGpuRenderer));
+        }
 #endif
         return WebGLAny(script_state,
                         String(ContextGL()->GetString(GL_RENDERER)));
@@ -4389,6 +4392,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
 #if BUILDFLAG(IS_LINUX)
         if (PresentsWindowsGpu()) {
           return WebGLAny(script_state, String(kWindowsGpuVendor));
+        }
+        if (PresentsMacosGpu()) {
+          return WebGLAny(script_state, String(kMacosGpuVendor));
         }
 #endif
         return WebGLAny(script_state,

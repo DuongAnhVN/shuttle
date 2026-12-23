@@ -22,11 +22,15 @@ namespace blink {
 // no persona claims another. Only what pages read changes; the limits Blink
 // and the GPU process enforce stay the host's.
 PLATFORM_EXPORT bool PresentsWindowsGpu();
+PLATFORM_EXPORT bool PresentsMacosGpu();
 
 inline constexpr char kWindowsGpuVendor[] = "Google Inc. (Intel)";
 inline constexpr char kWindowsGpuRenderer[] =
     "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 "
     "vs_5_0 ps_5_0, D3D11)";
+inline constexpr char kMacosGpuVendor[] = "Google Inc. (Apple)";
+inline constexpr char kMacosGpuRenderer[] =
+    "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)";
 inline constexpr int kWindowsGpuVertexUniformVectors = 4096;
 
 // Direct3D 11's value for a parameter getParameter() returns as a number,

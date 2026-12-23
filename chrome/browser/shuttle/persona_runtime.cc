@@ -216,10 +216,14 @@ void ApplyPersonaToRendererPrefs(const FingerprintPersona& persona,
   } else {
 #if BUILDFLAG(IS_LINUX)
     const auto& win_fonts = gfx::GetShuttleWindowsFontFamilies();
+    const auto& mac_fonts = gfx::GetShuttleMacosFontFamilies();
     if (persona.os == "windows" && !win_fonts.empty()) {
       prefs->font_allowlist_enabled = true;
       prefs->font_allowlist = win_fonts;
-    } else if (persona.os == "linux" && !win_fonts.empty()) {
+    } else if (persona.os == "macos" && !mac_fonts.empty()) {
+      prefs->font_allowlist_enabled = true;
+      prefs->font_allowlist = mac_fonts;
+    } else if (!win_fonts.empty() || !mac_fonts.empty()) {
       const auto& linux_fonts = gfx::GetShuttleLinuxFontFamilies();
       if (!linux_fonts.empty()) {
         prefs->font_allowlist_enabled = true;

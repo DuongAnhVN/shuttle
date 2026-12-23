@@ -273,6 +273,7 @@ source_set("common") {
     "use_counter/use_counter_feature.cc",
     "use_counter/use_counter_feature_tracker.cc",
     "use_counter/webdx_feature_maps.cc",
+    "user_agent/presents_macos_platform.cc",
     "user_agent/presents_windows_platform.cc",
     "user_agent/user_agent_metadata.cc",
     "view_source/rendering_preferences.cc",

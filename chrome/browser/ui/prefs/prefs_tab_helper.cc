@@ -45,6 +45,7 @@
 #include "media/media_buildflags.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/blink/public/common/user_agent/presents_macos_platform.h"
 #include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/icu/source/common/unicode/uchar.h"
@@ -421,6 +422,27 @@ void RegisterWindowsFontDefaults(user_prefs::PrefRegistrySyncable* registry,
     fonts_with_defaults.insert(pref.pref_name);
   }
 }
+constexpr auto kMacosFontDefaults = std::to_array<WindowsFontDefault>({
+    {prefs::kWebKitStandardFontFamily, "Times"},
+    {prefs::kWebKitFixedFontFamily, "Menlo"},
+    {prefs::kWebKitSerifFontFamily, "Times"},
+    {prefs::kWebKitSansSerifFontFamily, "Helvetica"},
+    {prefs::kWebKitCursiveFontFamily, "Apple Chancery"},
+    {prefs::kWebKitFantasyFontFamily, "Papyrus"},
+    {prefs::kWebKitMathFontFamily, "Times"},
+});
+
+void RegisterMacosFontDefaults(user_prefs::PrefRegistrySyncable* registry,
+                               UScriptCode browser_script,
+                               std::set<std::string>& fonts_with_defaults) {
+  for (const WindowsFontDefault& pref : kMacosFontDefaults) {
+    if (browser_script == GetScriptOfFontPref(pref.pref_name)) {
+      continue;
+    }
+    registry->RegisterStringPref(pref.pref_name, pref.family);
+    fonts_with_defaults.insert(pref.pref_name);
+  }
+}
 #endif  // BUILDFLAG(IS_LINUX)
 
 }  // namespace
@@ -534,13 +556,16 @@ void PrefsTabHelper::RegisterProfilePrefs(
   // browser: Windows' defaults in place of Linux's, for a Linux build
   // presenting Windows.
   const bool windows_font_defaults = blink::PresentsWindowsPlatform();
+  const bool macos_font_defaults = blink::PresentsMacosPlatform();
   if (windows_font_defaults) {
     RegisterWindowsFontDefaults(registry, browser_script, fonts_with_defaults);
+  } else if (macos_font_defaults) {
+    RegisterMacosFontDefaults(registry, browser_script, fonts_with_defaults);
   }
 #endif
   for (FontDefault pref : kFontDefaults) {
 #if BUILDFLAG(IS_LINUX)
-    if (windows_font_defaults) {
+    if (windows_font_defaults || macos_font_defaults) {
       break;
     }
 #endif

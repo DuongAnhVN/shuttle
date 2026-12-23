@@ -75,6 +75,62 @@ constexpr char kWindowsScanRules[] = R"(<?xml version="1.0"?>
 </fontconfig>
 )";
 
+std::vector<std::string>& WindowsDirPrefixes() {
+  static base::NoDestructor<std::vector<std::string>> prefixes;
+  return *prefixes;
+}
+
+std::vector<std::string>& MacosDirPrefixes() {
+  static base::NoDestructor<std::vector<std::string>> prefixes;
+  return *prefixes;
+}
+
+void AppendFontDirFiles(FcConfig* config,
+                        const base::FilePath& dir,
+                        bool recursive) {
+  base::FileEnumerator fonts(dir, recursive, base::FileEnumerator::FILES);
+  for (base::FilePath file = fonts.Next(); !file.empty(); file = fonts.Next()) {
+    FcConfigAppFontAddFile(
+        config, reinterpret_cast<const FcChar8*>(file.value().c_str()));
+  }
+}
+
+void AppendMacosFontPackToConfig(FcConfig* config) {
+  if (!config || base::CommandLine::ForCurrentProcess()->HasSwitch("type")) {
+    return;
+  }
+  std::vector<base::FilePath> dirs;
+  if (const char* env_dir = std::getenv("SHUTTLE_MACOS_FONTS_DIR");
+      env_dir && *env_dir) {
+    base::FilePath p(env_dir);
+    if (base::DirectoryExists(p)) {
+      dirs.push_back(p);
+    }
+  }
+  if (dirs.empty()) {
+    if (const char* home = std::getenv("HOME"); home && *home) {
+      base::FilePath p =
+          base::FilePath(home).Append(".local/share/shuttle/fonts/macos");
+      if (base::DirectoryExists(p)) {
+        dirs.push_back(p);
+      }
+    }
+  }
+  if (dirs.empty()) {
+    base::FilePath exe_dir;
+    if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
+      base::FilePath p = exe_dir.Append("browser_fonts").Append("macos");
+      if (base::DirectoryExists(p)) {
+        dirs.push_back(p);
+      }
+    }
+  }
+  for (const base::FilePath& dir : dirs) {
+    MacosDirPrefixes().push_back(dir.value());
+    AppendFontDirFiles(config, dir, /*recursive=*/true);
+  }
+}
+
 void AppendWindowsFontPackToConfig(FcConfig* config) {
   if (!config || base::CommandLine::ForCurrentProcess()->HasSwitch("type")) {
     return;
@@ -128,6 +184,7 @@ void AppendWindowsFontPackToConfig(FcConfig* config) {
   FcConfigParseAndLoadFromMemory(
       config, reinterpret_cast<const FcChar8*>(kWindowsScanRules), FcTrue);
   for (const base::FilePath& dir : dirs) {
+    WindowsDirPrefixes().push_back(dir.value());
     base::FileEnumerator fonts(dir, /*recursive=*/false,
                                base::FileEnumerator::FILES);
     for (base::FilePath file = fonts.Next(); !file.empty();
@@ -136,12 +193,17 @@ void AppendWindowsFontPackToConfig(FcConfig* config) {
     }
   }
   for (const base::FilePath& file : files) {
+    if (WindowsDirPrefixes().empty()) {
+      WindowsDirPrefixes().push_back(file.DirName().value());
+    }
     FcConfigAppFontAddFile(
         config, reinterpret_cast<const FcChar8*>(file.value().c_str()));
   }
 }
 
-std::vector<std::string> ExtractFamiliesFromSet(FcFontSet* set) {
+std::vector<std::string> ExtractFamiliesFromSet(
+    FcFontSet* set,
+    const std::vector<std::string>& path_prefixes) {
   std::vector<std::string> out;
   if (!set) {
     return out;
@@ -149,6 +211,24 @@ std::vector<std::string> ExtractFamiliesFromSet(FcFontSet* set) {
   std::set<std::string> seen;
   for (int i = 0; i < set->nfont; ++i) {
     FcPattern* pat = UNSAFE_TODO(set->fonts[i]);
+    if (!path_prefixes.empty()) {
+      FcChar8* file_ptr = nullptr;
+      if (FcPatternGetString(pat, FC_FILE, 0, &file_ptr) != FcResultMatch ||
+          !file_ptr) {
+        continue;
+      }
+      std::string_view file_sv(reinterpret_cast<const char*>(file_ptr));
+      bool matched = false;
+      for (const std::string& prefix : path_prefixes) {
+        if (file_sv.starts_with(prefix)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        continue;
+      }
+    }
     for (int j = 0;; ++j) {
       FcChar8* family = nullptr;
       if (FcPatternGetString(pat, FC_FAMILY, j, &family) != FcResultMatch ||
@@ -203,6 +283,7 @@ class COMPONENT_EXPORT(GFX) GlobalFontConfig {
     FcConfigReference(fc_config_);
 #if BUILDFLAG(IS_LINUX)
     AppendWindowsFontPackToConfig(fc_config_);
+    AppendMacosFontPackToConfig(fc_config_);
 #endif
 #if BUILDFLAG(IS_CHROMEOS)
     // TODO(b/268691415): Leave until M119 when all builds have the variable
@@ -486,9 +567,23 @@ bool AddAppFontDir(const base::FilePath& dir) {
 const std::vector<std::string>& GetShuttleWindowsFontFamilies() {
   static const base::NoDestructor<std::vector<std::string>> families([] {
     FcConfig* cfg = GetGlobalFontConfig();
-    return cfg ? ExtractFamiliesFromSet(
-                     FcConfigGetFonts(cfg, FcSetApplication))
-               : std::vector<std::string>{};
+    if (!cfg || WindowsDirPrefixes().empty()) {
+      return std::vector<std::string>{};
+    }
+    return ExtractFamiliesFromSet(FcConfigGetFonts(cfg, FcSetApplication),
+                                  WindowsDirPrefixes());
+  }());
+  return *families;
+}
+
+const std::vector<std::string>& GetShuttleMacosFontFamilies() {
+  static const base::NoDestructor<std::vector<std::string>> families([] {
+    FcConfig* cfg = GetGlobalFontConfig();
+    if (!cfg || MacosDirPrefixes().empty()) {
+      return std::vector<std::string>{};
+    }
+    return ExtractFamiliesFromSet(FcConfigGetFonts(cfg, FcSetApplication),
+                                  MacosDirPrefixes());
   }());
   return *families;
 }
@@ -496,7 +591,8 @@ const std::vector<std::string>& GetShuttleWindowsFontFamilies() {
 const std::vector<std::string>& GetShuttleLinuxFontFamilies() {
   static const base::NoDestructor<std::vector<std::string>> families([] {
     FcConfig* cfg = GetGlobalFontConfig();
-    return cfg ? ExtractFamiliesFromSet(FcConfigGetFonts(cfg, FcSetSystem))
+    return cfg ? ExtractFamiliesFromSet(FcConfigGetFonts(cfg, FcSetSystem),
+                                        {})
                : std::vector<std::string>{};
   }());
   return *families;

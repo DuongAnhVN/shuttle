@@ -75,6 +75,7 @@
 #include "ui/gfx/font_list.h"
 
 #if BUILDFLAG(IS_LINUX)
+#include "third_party/blink/public/common/user_agent/presents_macos_platform.h"
 #include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 #include "third_party/skia/include/ports/SkTypeface_fontations.h"
 #endif
@@ -249,11 +250,19 @@ void FontCache::SetPersonaFontAllowlist(
 }
 
 // static
-void FontCache::SetPersonaWindowsMode(bool is_windows) {
+void FontCache::SetPersonaOsMode(const std::string& os) {
+  const bool is_windows = (os == "windows");
+  const bool is_macos = (os == "macos");
   SetPresentsWindowsPlatform(is_windows);
+  SetPresentsMacosPlatform(is_macos);
 #if BUILDFLAG(IS_LINUX)
   SkTypeface_Fontations_SetWindowsNaturalMode(is_windows);
 #endif
+}
+
+// static
+void FontCache::SetPersonaWindowsMode(bool is_windows) {
+  SetPersonaOsMode(is_windows ? "windows" : "");
 }
 
 // static

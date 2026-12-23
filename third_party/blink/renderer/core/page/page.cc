@@ -771,7 +771,7 @@ void Page::SetRendererPreferences(const RendererPreferences& prefs) {
     ApplyPersonaIntlOverrides(/*page_is_going_away=*/false);
   }
   if (persona_os_changed) {
-    FontCache::SetPersonaWindowsMode(prefs.persona_os == "windows");
+    FontCache::SetPersonaOsMode(prefs.persona_os);
   }
   if (font_allowlist_changed) {
     FontCache::SetPersonaFontAllowlist(prefs.font_allowlist_enabled,

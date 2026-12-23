@@ -6,6 +6,7 @@
 
 #include <GLES3/gl3.h>
 
+#include "third_party/blink/public/common/user_agent/presents_macos_platform.h"
 #include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
 
 namespace blink {
@@ -69,6 +70,31 @@ constexpr std::string_view kWebgpuFeatures[] = {
     "timestamp-query",
 };
 
+constexpr IntValue kMacosIntValues[] = {
+    {GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, 32},
+    {GL_MAX_FRAGMENT_UNIFORM_VECTORS, 1024},
+    {GL_MAX_RENDERBUFFER_SIZE, 16384},
+    {GL_MAX_TEXTURE_IMAGE_UNITS, 16},
+    {GL_MAX_TEXTURE_SIZE, 16384},
+    {GL_MAX_VARYING_VECTORS, 31},
+    {GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, 16},
+    {GL_MAX_VERTEX_UNIFORM_VECTORS, 1024},
+    {GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS, 200704},
+    {GL_MAX_COMBINED_UNIFORM_BLOCKS, 24},
+    {GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS, 200704},
+    {GL_MAX_ELEMENT_INDEX, 4294967294},
+    {GL_MAX_FRAGMENT_INPUT_COMPONENTS, 124},
+    {GL_MAX_FRAGMENT_UNIFORM_BLOCKS, 12},
+    {GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, 4096},
+    {GL_MAX_SAMPLES, 4},
+    {GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS, 64},
+    {GL_MAX_UNIFORM_BUFFER_BINDINGS, 24},
+    {GL_MAX_VARYING_COMPONENTS, 124},
+    {GL_MAX_VERTEX_OUTPUT_COMPONENTS, 124},
+    {GL_MAX_VERTEX_UNIFORM_BLOCKS, 12},
+    {GL_MAX_VERTEX_UNIFORM_COMPONENTS, 4096},
+};
+
 constexpr std::string_view kHiddenExtensions[] = {
     "WEBGL_compressed_texture_astc",
     "WEBGL_compressed_texture_etc",
@@ -81,7 +107,19 @@ bool PresentsWindowsGpu() {
   return PresentsWindowsPlatform();
 }
 
+bool PresentsMacosGpu() {
+  return PresentsMacosPlatform();
+}
+
 std::optional<int64_t> WindowsGpuIntParameter(uint32_t pname) {
+  if (PresentsMacosGpu()) {
+    for (const IntValue& entry : kMacosIntValues) {
+      if (entry.pname == pname) {
+        return entry.value;
+      }
+    }
+    return std::nullopt;
+  }
   if (!PresentsWindowsGpu()) {
     return std::nullopt;
   }
@@ -94,7 +132,8 @@ std::optional<int64_t> WindowsGpuIntParameter(uint32_t pname) {
 }
 
 std::optional<float> WindowsGpuFloatParameter(uint32_t pname) {
-  if (!PresentsWindowsGpu() || pname != GL_MAX_TEXTURE_LOD_BIAS) {
+  if ((!PresentsWindowsGpu() && !PresentsMacosGpu()) ||
+      pname != GL_MAX_TEXTURE_LOD_BIAS) {
     return std::nullopt;
   }
   return 2.0f;
@@ -102,7 +141,13 @@ std::optional<float> WindowsGpuFloatParameter(uint32_t pname) {
 
 std::optional<std::array<int32_t, 2>> WindowsGpuIntPairParameter(
     uint32_t pname) {
-  if (!PresentsWindowsGpu() || pname != GL_MAX_VIEWPORT_DIMS) {
+  if (pname != GL_MAX_VIEWPORT_DIMS) {
+    return std::nullopt;
+  }
+  if (PresentsMacosGpu()) {
+    return std::array<int32_t, 2>{16384, 16384};
+  }
+  if (!PresentsWindowsGpu()) {
     return std::nullopt;
   }
   return std::array<int32_t, 2>{32767, 32767};
@@ -110,7 +155,13 @@ std::optional<std::array<int32_t, 2>> WindowsGpuIntPairParameter(
 
 std::optional<std::array<float, 2>> WindowsGpuFloatPairParameter(
     uint32_t pname) {
-  if (!PresentsWindowsGpu() || pname != GL_ALIASED_POINT_SIZE_RANGE) {
+  if (pname != GL_ALIASED_POINT_SIZE_RANGE) {
+    return std::nullopt;
+  }
+  if (PresentsMacosGpu()) {
+    return std::array<float, 2>{1.0f, 511.0f};
+  }
+  if (!PresentsWindowsGpu()) {
     return std::nullopt;
   }
   return std::array<float, 2>{1.0f, 1024.0f};
@@ -119,7 +170,7 @@ std::optional<std::array<float, 2>> WindowsGpuFloatPairParameter(
 bool WindowsGpuPrecisionFormat(uint32_t precision_type,
                                std::array<int32_t, 2>& range,
                                int32_t& precision) {
-  if (!PresentsWindowsGpu()) {
+  if (!PresentsWindowsGpu() && !PresentsMacosGpu()) {
     return false;
   }
   switch (precision_type) {
@@ -141,7 +192,7 @@ bool WindowsGpuPrecisionFormat(uint32_t precision_type,
 }
 
 bool WindowsGpuHidesExtension(std::string_view name) {
-  if (!PresentsWindowsGpu()) {
+  if (!PresentsWindowsGpu() && !PresentsMacosGpu()) {
     return false;
   }
   for (std::string_view hidden : kHiddenExtensions) {

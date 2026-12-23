@@ -34,6 +34,9 @@ COMPONENT_EXPORT(GFX)
 const std::vector<std::string>& GetShuttleWindowsFontFamilies();
 
 COMPONENT_EXPORT(GFX)
+const std::vector<std::string>& GetShuttleMacosFontFamilies();
+
+COMPONENT_EXPORT(GFX)
 const std::vector<std::string>& GetShuttleLinuxFontFamilies();
 
 }  // namespace gfx
