@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/numerics/byte_conversions.h"
 #include "base/strings/string_number_conversions.h"
@@ -179,19 +180,28 @@ void ApplyPersonaToRendererPrefs(const FingerprintPersona& persona,
   }
 
   const bool standard_protection = persona.protection.level == "standard";
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  const bool disable_canvas =
+      cmd && cmd->HasSwitch("shuttle-disable-canvas-noise");
+  const bool disable_audio =
+      cmd && cmd->HasSwitch("shuttle-disable-audio-noise");
+  const bool disable_rects =
+      cmd && cmd->HasSwitch("shuttle-disable-rects-noise");
+  const bool disable_webgl_limits =
+      cmd && cmd->HasSwitch("shuttle-disable-webgl-limits");
   if (standard_protection) {
     prefs->canvas_noise_token =
-        DerivePurposeToken(persona.seed, "shuttle:canvas:v1");
+        disable_canvas ? 0 : DerivePurposeToken(persona.seed, "shuttle:canvas:v1");
     prefs->audio_noise_token =
-        DerivePurposeToken(persona.seed, "shuttle:audio:v1");
+        disable_audio ? 0 : DerivePurposeToken(persona.seed, "shuttle:audio:v1");
     prefs->rects_noise_token =
-        DerivePurposeToken(persona.seed, "shuttle:rects:v1");
+        disable_rects ? 0 : DerivePurposeToken(persona.seed, "shuttle:rects:v1");
   } else {
     prefs->canvas_noise_token = 0;
     prefs->audio_noise_token = 0;
     prefs->rects_noise_token = 0;
   }
-  prefs->webgl_limits_normalized = standard_protection;
+  prefs->webgl_limits_normalized = standard_protection && !disable_webgl_limits;
   prefs->speech_voices_hidden = standard_protection;
   prefs->battery_status_fixed = standard_protection;
 
