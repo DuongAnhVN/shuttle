@@ -23,6 +23,7 @@
 
 #include "base/base_paths.h"
 #include "base/command_line.h"
+#include "base/compiler_specific.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/logging.h"
@@ -147,7 +148,7 @@ std::vector<std::string> ExtractFamiliesFromSet(FcFontSet* set) {
   }
   std::set<std::string> seen;
   for (int i = 0; i < set->nfont; ++i) {
-    FcPattern* pat = set->fonts[i];
+    FcPattern* pat = UNSAFE_TODO(set->fonts[i]);
     for (int j = 0;; ++j) {
       FcChar8* family = nullptr;
       if (FcPatternGetString(pat, FC_FAMILY, j, &family) != FcResultMatch ||
@@ -355,8 +356,7 @@ void InitializeGlobalFontConfigAsync() {
   // browser process when presenting Windows so earlier lookups cannot race and
   // observe the host's fonts.
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
-  if (!cmd->HasSwitch(::switches::kUseChromiumDefaults) &&
-      !cmd->HasSwitch("type")) {
+  if (!cmd->HasSwitch("type")) {
     GlobalFontConfig::GetInstance();
     return;
   }
