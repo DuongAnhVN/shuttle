@@ -4,6 +4,7 @@
 
 #include "gpu/command_buffer/service/d3d11_shader_translation.h"
 
+#include <array>
 #include <iterator>
 #include <map>
 #include <string_view>
@@ -105,7 +106,7 @@ struct ShaderExtension {
   // On for every context of a version it serves, whatever the host lists.
   bool always = false;
 };
-constexpr ShaderExtension kShaderExtensions[] = {
+constexpr auto kShaderExtensions = std::to_array<ShaderExtension>({
     {"GL_OES_standard_derivatives",
      &ShBuiltInResources::OES_standard_derivatives, true, false},
     {"GL_EXT_shader_texture_lod", &ShBuiltInResources::EXT_shader_texture_lod,
@@ -135,7 +136,7 @@ constexpr ShaderExtension kShaderExtensions[] = {
      /*always=*/true},
     // On with OVR_multiview2; the translator hides its macro in WebGL.
     {"GL_OVR_multiview", &ShBuiltInResources::OVR_multiview, false, true},
-};
+});
 
 static_assert(std::size(kShaderExtensions) <= 32);
 
