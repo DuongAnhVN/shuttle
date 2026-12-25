@@ -33,6 +33,7 @@
 #include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/shuttle/agent_proxy.h"
+#include "chrome/browser/shuttle/file_workspace.h"
 #include "chrome/browser/shuttle/persona_runtime.h"
 #include "chrome/browser/shuttle/browser_admin_auth.h"
 #include "chrome/browser/shuttle/fingerprint_persona.h"
@@ -520,7 +521,12 @@ base::DictValue BuildCapabilities() {
       .Set("bindingVersion", 1)
       .Set("browserEpoch", ProcessBrowserEpoch())
       .Set("hostOs", HostPersonaOs())
-      .Set("personaFeatures", std::move(persona_features));
+      .Set("personaFeatures", std::move(persona_features))
+      .Set("fileTools", base::DictValue()
+                            .Set("version", kFileToolsVersion)
+                            .Set("upload", FileToolsUploadAvailable())
+                            .Set("download", FileToolsDownloadAvailable())
+                            .Set("transfer", FileToolsTransferAvailable()));
 }
 
 // --- Value types -----------------------------------------------------------------

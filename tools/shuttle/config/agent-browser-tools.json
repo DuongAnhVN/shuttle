@@ -71,6 +71,38 @@
       ]
     },
     {
+      "name": "upload-file",
+      "ab": "upload",
+      "special": "upload",
+      "description": "Attach files already stored in the agent's workspace (in/...) to a file input on the page (main frame only). Returns attached and each file's name and size. Several files need an input with the multiple attribute, else not_multiple. expectedOrigin, when given, must match the tab's origin. Files are copied privately for the session; staging paths are never returned.",
+      "props": {
+        "selector": {
+          "type": "string",
+          "description": "@eN or CSS selector of the file input."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Workspace-relative paths under in/ (put-file first), at most 64."
+        },
+        "expectedOrigin": {
+          "type": "string",
+          "description": "Origin the main frame must have (e.g. https://example.com); fails with origin_mismatch otherwise."
+        }
+      },
+      "map": {
+        "selector": "",
+        "files": "",
+        "expectedOrigin": ""
+      },
+      "required": [
+        "selector",
+        "files"
+      ]
+    },
+    {
       "name": "type",
       "ab": "type",
       "description": "Type text key by key into an element (appends unless clear).",

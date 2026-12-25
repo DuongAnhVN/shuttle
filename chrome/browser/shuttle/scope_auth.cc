@@ -11,6 +11,7 @@
 #include "base/check.h"
 #include "base/containers/span.h"
 #include "base/no_destructor.h"
+#include "base/strings/string_util.h"
 #include "chrome/browser/shuttle/browser_profile_registry.h"
 #include "crypto/random.h"
 #include "crypto/secure_util.h"
@@ -139,6 +140,56 @@ bool IsFlattened(const base::DictValue* params) {
   return params && params->FindBool("flatten").value_or(false);
 }
 
+// True when `path` is an absolute normalized path strictly inside the
+// session's staging directory: no control characters, no "..", "." or empty
+// segments, no trailing slash.
+bool IsPathInsideStaging(std::string_view path, std::string_view staging_dir) {
+  if (staging_dir.empty() || path.size() <= staging_dir.size() + 1 ||
+      path.front() != '/' || staging_dir.front() != '/' ||
+      staging_dir.back() == '/') {
+    return false;
+  }
+  for (unsigned char c : path) {
+    if (c < 0x20 || c == 0x7f) {
+      return false;
+    }
+  }
+  if (!base::StartsWith(path, staging_dir) ||
+      path[staging_dir.size()] != '/') {
+    return false;
+  }
+  const std::string_view rest = path.substr(staging_dir.size() + 1);
+  if (rest.empty() || rest.back() == '/') {
+    return false;
+  }
+  size_t start = 0;
+  while (true) {
+    const size_t slash = rest.find('/', start);
+    const std::string_view segment =
+        slash == std::string_view::npos ? rest.substr(start)
+                                        : rest.substr(start, slash - start);
+    if (segment.empty() || segment == "." || segment == "..") {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    start = slash + 1;
+  }
+  return true;
+}
+
+bool AllStringsInsideStaging(const base::ListValue& list,
+                             std::string_view staging_dir) {
+  for (const base::Value& value : list) {
+    const std::string* path = value.GetIfString();
+    if (!path || !IsPathInsideStaging(*path, staging_dir)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 CdpCommandDecision DecideScopedCdpCommand(const CdpCommandInput& input) {
@@ -214,6 +265,34 @@ CdpCommandDecision DecideScopedCdpCommand(const CdpCommandInput& input) {
        method == "Browser.cancelDownload") &&
       !(params && params->contains("browserContextId"))) {
     return DenyCommand("Shuttle: name the session's own browserContextId");
+  }
+  // Upload files on a scoped connection may only come from the session's own
+  // private staging directory (upload-file copies workspace files there).
+  // Browser.setDownloadBehavior above is not relaxed.
+  if (method == "DOM.setFileInputFiles") {
+    const base::Value* files_value = params ? params->Find("files") : nullptr;
+    const base::ListValue* files =
+        files_value ? files_value->GetIfList() : nullptr;
+    if (!files ||
+        !AllStringsInsideStaging(*files, input.staging_dir)) {
+      return DenyCommand(
+          "Shuttle: file paths must be inside the session's staging directory");
+    }
+  } else if (method == "Input.dispatchDragEvent" && params) {
+    if (const base::Value* data_value = params->Find("data")) {
+      const base::DictValue* data = data_value->GetIfDict();
+      if (!data) {
+        return DenyCommand("Shuttle: malformed drag data");
+      }
+      if (const base::Value* files_value = data->Find("files")) {
+        const base::ListValue* files = files_value->GetIfList();
+        if (!files || !AllStringsInsideStaging(*files, input.staging_dir)) {
+          return DenyCommand(
+              "Shuttle: file paths must be inside the session's staging "
+              "directory");
+        }
+      }
+    }
   }
   return CdpCommandDecision();
 }

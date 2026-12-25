@@ -4,7 +4,8 @@
 # the PID it started), checks the exit status and the log for fatals, removes its temp dir, prints PASS/FAIL/SKIP.
 # Usage: scripts/smoke-all.sh <binary|Shuttle.app> [--with network,push,automation,profiles] [--mode headless|x11|wayland]
 #   Default: cdp, session-cdp, agents-page, isolation (agent storage across blank tabs), captcha-detect (the seven CAPTCHA tools, no sidecar), focus, sandbox (Linux only: the page is not built on macOS), mcp phase 1,
-#   restart on the same profile, mcp phase 2, tab-guards, page-tools (2x), throwaway, proxy, fingerprint-persona. Opt-in: network (own launch with --shuttle-listen=0.0.0.0, LAN),
+#   restart on the same profile, mcp phase 2, tab-guards, page-tools (2x), throwaway, proxy, files phase 1, restart on
+#   the same profile, files phase 2, fingerprint-persona. Opt-in: network (own launch with --shuttle-listen=0.0.0.0, LAN),
 #   push (needs SHUTTLE_SMOKE_NET=1, else SKIP), automation (own launch: --enable-automation, no debug port; binds
 #   9222 when free, else a free port). x11/wayland use the WSLg defaults (DISPLAY=:0, /mnt/wslg/runtime-dir) unless
 #   set. profiles (own launch with --shuttle-isolated-profiles on a fresh profile: browser profiles, scoped routing, CDP
@@ -127,6 +128,20 @@ else note launch-throwaway FAIL; stop; fi
 if launch "$tmp/proxy" --remote-debugging-port=0; then
   probe proxy 180 smoke-proxy.mjs "$tmp/proxy"; closed proxy
 else note launch-proxy FAIL; stop; fi
+# File tools: own launch on a fresh profile. Phase 1 checks the workspace, upload-file (sidecar), downloads and
+# session cleanup; it leaves agent smoke-files with out/persist.bin. Phase 2 restarts the same profile (the finished
+# file survives, no download history, delete-agent removes the workspace). Upload cases skip (3) if there is no
+# agent-browser sidecar; download cases still run.
+if launch "$tmp/files" --remote-debugging-port=0; then
+  probe files-phase1 300 smoke-files.mjs --phase1 "$tmp/files"; f1=$?
+  closed files
+  if [[ $f1 == 0 ]]; then
+    if launch "$tmp/files" --remote-debugging-port=0; then
+      probe files-phase2 60 smoke-files.mjs --phase2 "$tmp/files"; closed files2
+    else note launch-files2 FAIL; stop; fi
+  elif [[ $f1 == 3 ]]; then note files-phase2 "SKIP (phase 1 skipped)"
+  else note files-phase2 "SKIP (phase 1 failed)"; fi
+else note launch-files FAIL; stop; fi
 # Fingerprint persona (ONE per Chromium profile, shared by all agents): own launch on a seeded profile (a valid persisted
 # profile persona plus a legacy per-agent one that must be ignored); its udd is read for the Preferences checks. The
 # runtime probe (headers and page values with a profile persona, sharing between agents, update, clear) runs on the

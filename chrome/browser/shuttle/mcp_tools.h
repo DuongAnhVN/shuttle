@@ -34,6 +34,11 @@ struct ToolResult {
   // fixed text (never a secret, path, seed or endpoint).
   static ToolResult ProfileFailure(const BrowserProfileFailure& failure);
   static ToolResult ProfileFailure(BrowserProfileError code);
+  // A fileTools contract error: isError:true and structuredContent.error =
+  // {code, message} (invalid_path, file_not_found, file_too_large,
+  // workspace_full, origin_mismatch, not_multiple, unknown_download,
+  // unsupported). The message never contains a filesystem path.
+  static ToolResult ContractError(std::string code, std::string message);
   static ToolResult Image(std::string base64_data, std::string mime_type);
 
   base::DictValue ToValue() &&;

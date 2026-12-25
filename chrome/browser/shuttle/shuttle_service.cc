@@ -27,6 +27,8 @@
 #include "chrome/browser/shuttle/browser_profile_registry.h"
 #include "chrome/browser/shuttle/browser_profile_router.h"
 #include "chrome/browser/shuttle/captcha_registry.h"
+#include "chrome/browser/shuttle/download_registry.h"
+#include "chrome/browser/shuttle/file_workspace.h"
 #include "chrome/browser/shuttle/scope_auth.h"
 #include "chrome/browser/shuttle/mcp_tools.h"
 #include "chrome/browser/shuttle/page_tools.h"
@@ -347,9 +349,20 @@ ShuttleService::ShuttleService(Profile* profile)
                               base::Unretained(sessions_.get())))),
       page_tools_(std::make_unique<PageToolManager>(sessions_.get(),
                                                     profiles_.get(),
-                                                    profile->GetPath())) {
+                                                    profile->GetPath())),
+      downloads_(
+          std::make_unique<DownloadRegistry>(profile, sessions_.get())) {
   sessions_->SetSessionClosedCallback(base::BindRepeating(
-      &PageToolManager::OnSessionClosed, base::Unretained(page_tools_.get())));
+      [](PageToolManager* page_tools, DownloadRegistry* downloads,
+         const std::string& session_id) {
+        // Cancel the session's in-flight downloads and delete its private
+        // upload staging; then close its sidecar.
+        downloads->OnSessionClosed(session_id);
+        page_tools->OnSessionClosed(session_id);
+      },
+      base::Unretained(page_tools_.get()),
+      base::Unretained(downloads_.get())));
+  downloads_->Initialize();
 }
 
 ShuttleService::~ShuttleService() = default;
@@ -743,6 +756,7 @@ void ShuttleService::Shutdown() {
   // partition spike with Browser.close).
   throwaway_timer_.Stop();
   profiles_->FlushAllCookies();
+  downloads_->Shutdown();
   page_tools_->Shutdown();
 }
 
@@ -760,7 +774,8 @@ ShuttleService::CreateScopedConnectionFilter(const std::string& session_id,
   return std::make_unique<SessionCdpFilter>(
       sessions_->GetWeakPtr(), session_id,
       /*page_connection=*/!page_target_id.empty(), page_target_id,
-      std::move(scope));
+      std::move(scope),
+      SessionStagingDir(profile_->GetPath(), session_id).AsUTF8Unsafe());
 }
 
 bool ShuttleService::HasDescendantHandles() const {
@@ -806,18 +821,20 @@ ShuttleService::CreateConnectionFilter(const std::string& session_id,
     if (!sessions_->Get(session_id)) {
       return nullptr;
     }
-    return std::make_unique<SessionCdpFilter>(sessions_->GetWeakPtr(),
-                                              session_id,
-                                              /*page_connection=*/false);
+    return std::make_unique<SessionCdpFilter>(
+        sessions_->GetWeakPtr(), session_id, /*page_connection=*/false,
+        /*page_target_id=*/std::string(), /*scope=*/std::nullopt,
+        SessionStagingDir(profile_->GetPath(), session_id).AsUTF8Unsafe());
   }
   content::WebContents* contents = SessionManager::FindTab(target_id);
   std::string owner = contents ? SessionManager::SessionOf(contents) : "";
   if (owner.empty()) {
     return nullptr;
   }
-  return std::make_unique<SessionCdpFilter>(sessions_->GetWeakPtr(), owner,
-                                            /*page_connection=*/true,
-                                            target_id);
+  return std::make_unique<SessionCdpFilter>(
+      sessions_->GetWeakPtr(), owner, /*page_connection=*/true, target_id,
+      /*scope=*/std::nullopt,
+      SessionStagingDir(profile_->GetPath(), owner).AsUTF8Unsafe());
 }
 
 }  // namespace shuttle

@@ -36,6 +36,7 @@ class TabGroupId;
 namespace shuttle {
 
 class AvatarCache;
+class DownloadRegistry;
 class PageToolManager;
 class ProfileRegistry;
 class ProxyTabSync;
@@ -141,6 +142,10 @@ class ShuttleService : public KeyedService {
   Profile* profile() const { return profile_; }
   ProfileRegistry& profiles() { return *profiles_; }
   SessionManager& sessions() { return *sessions_; }
+  DownloadRegistry& downloads() { return *downloads_; }
+  base::WeakPtr<ShuttleService> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
 
   // KeyedService:
   void Shutdown() override;
@@ -167,6 +172,9 @@ class ShuttleService : public KeyedService {
   std::unique_ptr<AvatarCache> avatars_;
   // After sessions_: sidecars die before the sessions they serve.
   std::unique_ptr<PageToolManager> page_tools_;
+  // After sessions_: observes the profile's downloads and owns the Shuttle
+  // target resolver; destroyed before the session manager it queries.
+  std::unique_ptr<DownloadRegistry> downloads_;
   base::RepeatingTimer throwaway_timer_;
   base::WeakPtrFactory<ShuttleService> weak_factory_{this};
 };

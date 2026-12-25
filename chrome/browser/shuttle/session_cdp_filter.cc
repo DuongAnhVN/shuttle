@@ -176,12 +176,14 @@ SessionCdpFilter::SessionCdpFilter(base::WeakPtr<SessionManager> manager,
                                    std::string session_id,
                                    bool page_connection,
                                    std::string page_target_id,
-                                   std::optional<FilterScope> scope)
+                                   std::optional<FilterScope> scope,
+                                   std::string staging_dir)
     : manager_(std::move(manager)),
       session_id_(std::move(session_id)),
       page_connection_(page_connection),
       page_target_id_(std::move(page_target_id)),
-      scope_(std::move(scope)) {
+      scope_(std::move(scope)),
+      staging_dir_(std::move(staging_dir)) {
   if (scope_ && manager_) {
     manager_->OnConnectionOpened();
   }
@@ -318,6 +320,7 @@ CdpCommandDecision SessionCdpFilter::ScopedDecision(
     input.own_browser_context_id = scope_->browser_context_id;
   }
   input.params = params;
+  input.staging_dir = staging_dir_;
   return DecideScopedCdpCommand(input);
 }
 

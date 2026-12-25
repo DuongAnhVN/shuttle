@@ -113,11 +113,13 @@ connection filtered to the session (content hook `DevToolsManagerDelegate::Creat
 [agent-browser](https://github.com/vercel-labs/agent-browser) (Rust, Apache-2.0, bundled unmodified with LICENSE +
 NOTICE) supplies the page tools, proxied through `/mcp`.
 
-- `tools/list` = the agent/session/tab tools + ~24 curated page tools (`snapshot click fill type press select check
+- `tools/list` = the agent/session/tab tools + curated page tools (`snapshot click fill upload-file type press select check
   uncheck scroll wait-for eval get-text screenshot back forward reload console errors state-save state-load hover
   dblclick find open`), ~7.6 KB of schema instead of agent-browser's 63 KB `core` set. Kebab-case names; every page
   tool takes a required `targetId` (the session is derived from the tab). `wait-for` merges the five `wait_*` tools.
-  Hidden: tabs, close, profile/auth/launch, `path`/`extraArgs`, downloads/uploads.
+  `upload-file` is handled in C++ (see "Files and downloads"); the sidecar's own `upload` tool is only called after the
+  browser staged the files. Hidden: tabs, close, profile/auth/launch, `path`/`extraArgs`; agent-browser's own
+  download/upload path arguments are never passed through.
 - Definitions: `config/agent-browser-tools.json` → `scripts/gen-page-tools.mjs` → `page_tools_data.inc` (C++ raw
   string; regenerate and commit together). Args are whitelisted against each tool's schema; unknown args are an error.
   Results drop agent-browser's `structuredContent`/`lifecycle` envelope (`click` → `{"clicked":"@e3"}`, no data → `ok`).
@@ -146,6 +148,85 @@ NOTICE) supplies the page tools, proxied through `/mcp`.
   `scripts/fetch-agent-browser.sh <Helpers-dir>` installs the pinned version; `release-mac.sh` signs it with the app.
 - Later, data-driven: port the hot-path tools (snapshot, click, fill, press, wait-for, eval) to in-browser C++ with the
   same names, refs and output; the sidecar keeps the long tail.
+
+## Files and downloads
+
+Per-agent private file workspace plus upload through the sidecar and download through Chromium's download pipeline
+(Plan 2/2). `get-capabilities` adds `fileTools: {version: 1, upload, download, transfer}` (`capabilitiesVersion` stays
+1): `true` when the components are compiled in; upload also needs the agent-browser sidecar at runtime. Errors use the
+same envelope as other tools (`isError: true`, `structuredContent.error: {code, message}`, text JSON) with codes
+`invalid_path`, `file_not_found`, `file_too_large`, `workspace_full`, `origin_mismatch`, `not_multiple`,
+`unknown_download`, `unsupported`.
+
+- **Workspace.** `<profile>/shuttle/files/<agent>/{in,out}` (directories 0700, files 0600; nested directories 0700),
+  removed when the agent is deleted (and its storage/profile) or with the profile. Paths are relative to `in/` or
+  `out/`; absolute paths, `..`, `.`, empty segments, backslashes, control characters, invalid UTF-8 and overlong
+  names/paths are refused (`invalid_path`), while Unicode names are accepted. Each segment is opened with `openat`
+  + `O_NOFOLLOW`, then `fstat` must show a private regular file owned by the user with one link (`st_nlink == 1`,
+  not group/world writable); symlinks, hard links and non-private files are refused or omitted from listings. All disk
+  I/O runs off the UI thread (`ProfileRegistry`'s file sequence). Limits: 2 GiB per file, 10 GiB per agent, 512 KiB per
+  MCP chunk, 64 files per upload.
+- **`put-file {agent, path, data, offset?, final?}`.** Base64 chunk (at most 512 KiB decoded) written at `offset`
+  (contiguous chunks) under `in/...`; `final: true` publishes it atomically (`linkat` + unlink) and never overwrites
+  an existing file. Returns `{path, size, final}`. Partial files live under reserved hidden temp names and are not
+  listed.
+- **`read-file {agent, path, offset?, length?}`.** Reads at most 512 KiB (default `length` 512 KiB, max 512 KiB; larger
+  is `file_too_large`) from `in/` or `out/`. Returns `{path, offset, length, size, eof, data}` (base64; `length` is
+  the bytes returned).
+- **`list-files {agent, path?}`.** Sorted `{files:[{path, size}]}` for `in/` and `out/` (or under `path`); regular
+  private files only (links omitted; missing file is `file_not_found`).
+- **`delete-file {agent, path}`.** Deletes one private regular file (symlinks, hard links and directories are
+  `invalid_path`); returns `{path, deleted: true}`.
+- **`upload-file {targetId, selector, files[], expectedOrigin?}`** (page tool, main frame only; mutating, so blocked
+  while a CAPTCHA on the tab is solving/executing/verifying). `files` are workspace paths under `in/` (non-empty, at
+  most 64). One file works with a CSS selector or `@ref`; several files need a CSS selector and an input with the
+  `multiple` attribute, checked in the page's isolated world (otherwise `not_multiple`, never silently truncated; a
+  `@ref` with several files is `unsupported`). `expectedOrigin` must be an http/https origin matching the tab's main
+  frame (`origin_mismatch` checked before staging, after staging and after attach; a page that read the files before
+  a late mismatch cannot be undone). The browser copies the files from the opened workspace descriptors into
+  `<profile>/shuttle/staging/<session_id>/<call>/<i>/<basename>` (private 0700/0600), so later edits or replacement
+  of the workspace file do not change the staged copy; the sidecar then calls `agent_browser_upload` with the staging
+  paths. Staging paths are scrubbed from every result and error; success returns `{attached: true, files:[{name,
+  size}]}`. The session's staging directory is deleted on session close (and shutdown). `get-capabilities.fileTools.
+  upload` reflects the compiled component; a missing sidecar returns an error.
+- **`download-url {targetId, url}`.** http/https only (anything else `unsupported`); uses
+  `DownloadRequestUtils::CreateDownloadForWebContentsMainFrame` with `set_prompt(false)` and
+  `DownloadManager::DownloadUrl`, so the download uses the leased tab's cookies, proxy and storage partition, with no
+  save dialog. Returns `{started, targetId, url}`.
+- **Downloads.** `DownloadRegistry` observes the profile's `DownloadManager` for every Profile: at creation
+  (`IN_PROGRESS` only, so history loaded after a restart is not restored) it captures the owner from the original
+  `WebContents` (session, agent, tab). Downloads with an unknown owner are never listed. `downloadId` is the download
+  GUID. `list-downloads {agent, targetId?}` returns `{downloads:[{downloadId, agent, targetId, sessionId, url, state,
+  filename, path, receivedBytes, totalBytes}]}` (downloads triggered by clicks, `<a download>`, blob URLs, POST and
+  `target=_blank` tabs are included); `get-download` and `cancel-download {agent, downloadId}` answer
+  `unknown_download` for an unknown id or another agent's download. States: `pending`, `in_progress`, `complete`,
+  `interrupted`, `cancelled`, `blocked`. Closing a session cancels its in-progress downloads; finished files remain
+  visible through `list-files` after a restart.
+- **Target routing and safety.** The hook lives inside `DownloadTargetDeterminer::DoGenerateTargetPath` (via the
+  delegate's `GetShuttleDownloadDirectory`), not by pre-setting a path in `DetermineDownloadTarget`: when the agent
+  owns the download and the path is not forced, the virtual path is set to
+  `<profile>/shuttle/files/<agent>/out/<SanitizeDownloadFilename(suggested)>` with `UNIQUIFY`, `confirmation_reason_
+  = NONE`, extensions not notified and `create_target_directory_ = false`. The path is not forced and no confirmation
+  is requested, so danger, insecure-download and URL checks still run and dangerous types (e.g. `.exe`) stay
+  `blocked`; there is no bypass tool. `ChromeDownloadManagerDelegate::ReserveVirtualPath` creates the `out/`
+  directory (0700, no links) on a blocking thread pool task and reserves through `DownloadPathReservationTracker`;
+  any failure returns `SAME_AS_SOURCE` with an empty path (interrupted with `FILE_SAME_AS_SOURCE`, never a prompt or
+  fallback to the user's Downloads folder). `DownloadPrefs` is never modified. Agent downloads are never auto-opened
+  (`ShouldAutomaticallyOpenFile`, `ShouldAutomaticallyOpenFileByPolicy` and `SetOpenWhenComplete(false)`). Download
+  files are created 0600 by `base::File`/`ReplaceFileWithPermissions`; Chromium still writes its own intermediate
+  files in `out/`.
+- **Scoped CDP.** On session connections, `DOM.setFileInputFiles` is allowed only with a list of string paths
+  strictly inside that session's staging directory (an empty list is allowed); malformed `Input.dispatchDragEvent`
+  data or drag `files` outside the staging directory are denied. `Browser.setDownloadBehavior` is not relaxed (the
+  sensitive-command rule in `scope_auth.cc` still requires the session's own `browserContextId` in isolated
+  profiles); the tools never call `Browser.setDownloadBehavior`.
+- **Probes.** `smoke-files.mjs` (own fresh-profile launch in `smoke-all.sh`; phase 1 then a restart on the same
+  profile for phase 2): workspace round trips and errors, upload types/empty/large/Unicode/multiple/non-multiple/
+  origin/staging immutability/path scrubbing, symlink/hard link/traversal refusals, scoped CDP denials, downloads
+  (direct, duplicate UNIQUIFY, cookie, PDF, Content-Disposition traversal, `<a download>`, blob, POST, new tab,
+  concurrent, cancel, server drop, dangerous `.exe` blocked, session close cancel, other-agent scoping) with SHA-256
+  comparisons and 0700/0600 checks, then restart persistence/no-history/delete-agent cleanup. Unit tests:
+  `file_workspace_unittest.cc` (`unit_tests`). Written; not yet compiled or run.
 
 ## `chrome://agents`
 
@@ -468,7 +549,8 @@ policy (`detect-only` vs `auto-solve`, provider, attempts) never reaches the bro
   two changed canvas roles, no input and unchanged capture, rule status and event ring. Native build/runtime
   validation is still required on a supported host.
 - **Tab lock**: while a challenge is `solving`/`executing`/`verifying`, the mutating page tools (click, dblclick,
-  hover, fill, type, press, select, check, uncheck, scroll, open, back, forward, reload, eval, state-load, and `find`
+  hover, fill, type, press, select, check, uncheck, scroll, open, back, forward, reload, eval, state-load,
+  upload-file, and `find`
   when its action is click/fill/check/hover) and session CDP
   `Input.*` / `Page.navigate`/`reload`/`goBack`/`goForward` on that tab answer `captcha-in-progress` (with the state);
   `verifying` is reported as `executing`; reads (`snapshot`, `get-text`, `screenshot`, `console`, `errors`, `wait-for`,
@@ -506,8 +588,8 @@ before. With it:
   `create-browser-profile`, `list-browser-profiles`, `load-browser-profile`, `stop-browser-profile`,
   `delete-browser-profile` (admin only; absent from a non-admin `tools/list`; a non-admin call is `forbidden`).
   `get-capabilities` returns `{capabilitiesVersion, isolatedProfiles:{supported,enabled}, scopedRouting,
-  profileScopeMetadata:"shuttle/profileId", bindingVersion, browserEpoch}`; `scopedRouting` is true only after the
-  scoped CDP/drain delegates are installed.
+  profileScopeMetadata:"shuttle/profileId", bindingVersion, browserEpoch, fileTools:{version,upload,download,
+  transfer}}`; `scopedRouting` is true only after the scoped CDP/drain delegates are installed.
 - **Scope selector.** `params._meta["shuttle/profileId"] = "bp_<32 hex>"` on any other tool call, parsed before any session
   is touched. Needs admin (`forbidden` otherwise, a selector grants nothing). Malformed (including a non-object `_meta`,
   `null`, a non-string) is `invalid_profile_key`; unknown `profile_not_found`; not ready `profile_not_ready`. No selector:
@@ -527,6 +609,8 @@ before. With it:
   its own targets (including popups, workers and flattened child sessions), no foreign BrowserContext, no
   `Target.create/disposeBrowserContext`, no browser-level `Storage.*` except the agent's own cookies, no window-bounds,
   command-line or histogram commands, and permission/download commands only with its own `browserContextId`.
+  `DOM.setFileInputFiles` and `Input.dispatchDragEvent` file lists are additionally limited to the session's own
+  staging directory (see "Files and downloads").
 - **Persona.** `set-fingerprint` with a selector (admin) is the only tool that addresses a `stopped` Profile: it does not
   load it, it calls `BrowserProfileRouter::ReplacePersona`, which validates the persona (a FULL persona: `preset`
   required, known time zone; `persona_invalid` otherwise, arguments are exactly `{fingerprint}`), persists the new intent,

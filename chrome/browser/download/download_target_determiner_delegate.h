@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+#include "base/files/file_path.h"
 #include "base/functional/callback_forward.h"
 #include "chrome/browser/download/download_confirmation_reason.h"
 #include "chrome/browser/download/download_confirmation_result.h"
@@ -141,6 +142,13 @@ class DownloadTargetDeterminerDelegate {
   // Get the MIME type for the given file.
   virtual void GetFileMimeType(const base::FilePath& path,
                                GetFileMimeTypeCallback callback) = 0;
+
+  // Shuttle: the private output directory of the agent that owns `download`,
+  // or nullopt for an ordinary user download. When set, the determiner routes
+  // the download there with a sanitized name and UNIQUIFY, without forcing the
+  // path and without suppressing any danger/insecure check.
+  virtual std::optional<base::FilePath> GetShuttleDownloadDirectory(
+      download::DownloadItem* download);
 
  protected:
   virtual ~DownloadTargetDeterminerDelegate();

@@ -207,13 +207,15 @@ constexpr char kOwnContext[] = "ABCDEF0123456789ABCDEF0123456789";
 CdpCommandDecision Decide(std::string_view method,
                           CdpForm form,
                           const char* params_json = nullptr,
-                          bool managed = true) {
+                          bool managed = true,
+                          std::string_view staging_dir = std::string_view()) {
   base::DictValue params;
   CdpCommandInput input;
   input.method = method;
   input.form = form;
   input.managed = managed;
   input.own_browser_context_id = kOwnContext;
+  input.staging_dir = staging_dir;
   if (params_json) {
     params = ParseDict(params_json);
     input.params = &params;
@@ -363,6 +365,67 @@ TEST(ScopeAuthCdpPolicyTest, OrdinaryCommandsPass) {
               Decide("Network.getAllCookies", form).verdict);
     EXPECT_EQ(CdpCommandVerdict::kAllow,
               Decide("Target.getTargets", form).verdict);
+  }
+}
+
+TEST(ScopeAuthCdpPolicyTest, FileInputCommandsAreConfinedToSessionStaging) {
+  constexpr char kStaging[] = "/tmp/prof/shuttle/staging/sess1";
+  for (CdpForm form : kForms) {
+    EXPECT_EQ(CdpCommandVerdict::kAllow,
+              Decide("DOM.setFileInputFiles", form,
+                     R"({"files":["/tmp/prof/shuttle/staging/sess1/call/0/a.txt"]})",
+                     true, kStaging)
+                  .verdict);
+    EXPECT_EQ(CdpCommandVerdict::kAllow,
+              Decide("DOM.setFileInputFiles", form, R"({"files":[]})", true,
+                     kStaging)
+                  .verdict);
+    for (const char* json :
+         {R"({"files":["/etc/passwd"]})",
+          R"({"files":["/tmp/prof/shuttle/staging/sess1/../other/a.txt"]})",
+          R"({"files":["/tmp/prof/shuttle/staging/sess10/call/0/a.txt"]})",
+          R"({"files":["/tmp/prof/shuttle/staging/sess1"]})",
+          R"({"files":["/tmp/prof/shuttle/staging/sess1/"]})",
+          R"({"files":["/tmp/prof/shuttle/staging/sess1/a\u0000b"]})",
+          R"({"files":["relative/a.txt"]})", R"({"files":[7]})",
+          R"({"files":"/tmp/prof/shuttle/staging/sess1/call/0/a.txt"})",
+          R"({})"}) {
+      EXPECT_EQ(CdpCommandVerdict::kDeny,
+                Decide("DOM.setFileInputFiles", form, json, true, kStaging)
+                    .verdict)
+          << json;
+    }
+    // No staging directory configured: no file path is accepted.
+    EXPECT_EQ(CdpCommandVerdict::kDeny,
+              Decide("DOM.setFileInputFiles", form,
+                     R"({"files":["/tmp/prof/shuttle/staging/sess1/call/0/a.txt"]})")
+                  .verdict);
+    EXPECT_EQ(CdpCommandVerdict::kAllow,
+              Decide("Input.dispatchDragEvent", form,
+                     R"({"type":"dragEnter","x":1,"y":1,"data":{"items":[],"files":["/tmp/prof/shuttle/staging/sess1/call/0/a.txt"]}})",
+                     true, kStaging)
+                  .verdict);
+    EXPECT_EQ(CdpCommandVerdict::kAllow,
+              Decide("Input.dispatchDragEvent", form,
+                     R"({"type":"dragOver","x":1,"y":1,"data":{"items":[]}})",
+                     true, kStaging)
+                  .verdict);
+    for (const char* json :
+         {R"({"type":"dragEnter","data":{"files":["/etc/passwd"]}})",
+          R"({"type":"dragEnter","data":{"files":["/tmp/prof/shuttle/staging/sess1/../x"]}})",
+          R"({"type":"dragEnter","data":{"files":"/tmp/prof/shuttle/staging/sess1/a"}})",
+          R"({"type":"dragEnter","data":"bad"})"}) {
+      EXPECT_EQ(CdpCommandVerdict::kDeny,
+                Decide("Input.dispatchDragEvent", form, json, true, kStaging)
+                    .verdict)
+          << json;
+    }
+    // Browser.setDownloadBehavior is not relaxed by a staging path.
+    EXPECT_EQ(CdpCommandVerdict::kDeny,
+              Decide("Browser.setDownloadBehavior", form,
+                     R"({"behavior":"allow","downloadPath":"/tmp/prof/shuttle/staging/sess1"})",
+                     true, kStaging)
+                  .verdict);
   }
 }
 

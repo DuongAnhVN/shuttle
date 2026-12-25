@@ -122,6 +122,10 @@ struct CdpCommandInput {
   // `Profile::UniqueId()` of the connection's own Profile.
   std::string_view own_browser_context_id;
   raw_ptr<const base::DictValue> params = nullptr;
+  // Absolute path of the session's private upload staging directory
+  // (<profile>/shuttle/staging/<session_id>): DOM.setFileInputFiles and drag
+  // events may only name files inside it. Empty denies every file path.
+  std::string_view staging_dir;
 };
 
 struct CdpCommandDecision {

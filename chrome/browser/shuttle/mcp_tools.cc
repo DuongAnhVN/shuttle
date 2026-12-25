@@ -5,24 +5,30 @@
 #include "chrome/browser/shuttle/mcp_tools.h"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <stdint.h>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/base64.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/json/json_writer.h"
 #include "base/i18n/time_formatting.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/rand_util.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/types/expected.h"
@@ -32,6 +38,8 @@
 #include "chrome/browser/shuttle/browser_profile_registry.h"
 #include "chrome/browser/shuttle/browser_profile_router.h"
 #include "chrome/browser/shuttle/captcha_tools.h"
+#include "chrome/browser/shuttle/download_registry.h"
+#include "chrome/browser/shuttle/file_workspace.h"
 #include "chrome/browser/shuttle/fingerprint_persona.h"
 #include "chrome/browser/shuttle/managed_profile_bootstrap.h"
 #include "chrome/browser/shuttle/network_access.h"
@@ -189,6 +197,98 @@ content::WebContents* GetLeasedTab(const ToolContext& context,
     return nullptr;
   }
   return contents;
+}
+
+// Files and downloads -------------------------------------------------------
+
+// JSON cannot carry int64 exactly above 2^53. Byte counts and offsets are
+// emitted as an integer when they fit in `int`, otherwise as a double (which
+// is exact up to 2^53, far above the 10 GiB workspace cap).
+base::Value Int64Value(int64_t value) {
+  if (value >= std::numeric_limits<int>::min() &&
+      value <= std::numeric_limits<int>::max()) {
+    return base::Value(static_cast<int>(value));
+  }
+  return base::Value(static_cast<double>(value));
+}
+
+bool GetInt64Value(const base::Value& value, int64_t* out) {
+  if (value.is_int()) {
+    *out = value.GetInt();
+    return true;
+  }
+  if (!value.is_double()) {
+    return false;
+  }
+  const double number = value.GetDouble();
+  constexpr double kMaxSafeInteger = 9007199254740992.0;  // 2^53
+  if (!std::isfinite(number) || number < -kMaxSafeInteger ||
+      number > kMaxSafeInteger || std::floor(number) != number) {
+    return false;
+  }
+  *out = static_cast<int64_t>(number);
+  return true;
+}
+
+// `key` as an int64: `fallback` when absent and not required; false with
+// `error` set when present but not an integer.
+bool GetInt64Arg(const base::DictValue& args,
+                 std::string_view key,
+                 bool required,
+                 int64_t fallback,
+                 int64_t* out,
+                 std::string* error) {
+  const base::Value* value = args.Find(key);
+  if (!value) {
+    if (required) {
+      *error = MissingArgument(key);
+      return false;
+    }
+    *out = fallback;
+    return true;
+  }
+  if (!GetInt64Value(*value, out)) {
+    *error = base::StrCat({key, " must be an integer"});
+    return false;
+  }
+  return true;
+}
+
+// Resolves a required `agent` argument of a file/download tool: an existing
+// agent of this Profile with a safe workspace directory name.
+const std::string* RequireAgent(const ToolContext& context,
+                                const base::DictValue& args,
+                                ToolCallback& callback) {
+  const std::string* agent = GetString(args, "agent");
+  if (!agent) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("agent")));
+    return nullptr;
+  }
+  if (!IsValidWorkspaceAgentId(*agent) ||
+      !context.service->profiles().Exists(*agent)) {
+    std::move(callback).Run(ToolResult::Error("Unknown agent: " + *agent));
+    return nullptr;
+  }
+  return agent;
+}
+
+ToolResult FileFailure(const FileError& error) {
+  return ToolResult::ContractError(std::string(FileErrorCodeName(error.code)),
+                                   error.message);
+}
+
+base::DictValue DescribeDownload(const DownloadInfo& info) {
+  return base::DictValue()
+      .Set("downloadId", info.download_id)
+      .Set("agent", info.agent)
+      .Set("targetId", info.target_id)
+      .Set("sessionId", info.session_id)
+      .Set("url", info.url)
+      .Set("state", info.state)
+      .Set("filename", info.filename)
+      .Set("path", info.path)
+      .Set("receivedBytes", Int64Value(info.received_bytes))
+      .Set("totalBytes", Int64Value(info.total_bytes));
 }
 
 std::optional<gfx::Size> GetViewport(const base::DictValue& args,
@@ -1285,6 +1385,388 @@ void CaptureTab(const ToolContext& context,
           png, std::move(callback)));
 }
 
+// Files and downloads -------------------------------------------------------
+
+void PutFileTool(const ToolContext& context,
+                 const base::DictValue& args,
+                 ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  const std::string* path = GetString(args, "path");
+  if (!path) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("path")));
+    return;
+  }
+  const base::Value* data_arg = args.Find("data");
+  if (!data_arg || !data_arg->is_string()) {
+    std::move(callback).Run(ToolResult::Error("data must be a base64 string"));
+    return;
+  }
+  int64_t offset = 0;
+  std::string error;
+  if (!GetInt64Arg(args, "offset", /*required=*/false, 0, &offset, &error)) {
+    std::move(callback).Run(ToolResult::Error(error));
+    return;
+  }
+  if (offset < 0) {
+    std::move(callback).Run(
+        ToolResult::ContractError("invalid_path", "Offset must be >= 0"));
+    return;
+  }
+  bool final = false;
+  if (!GetBoolArg(args, "final", &final, &error)) {
+    std::move(callback).Run(ToolResult::Error(error));
+    return;
+  }
+  std::string decoded;
+  if (!base::Base64Decode(data_arg->GetString(), &decoded,
+                          base::Base64DecodePolicy::kStrict)) {
+    std::move(callback).Run(ToolResult::Error("data must be valid base64"));
+    return;
+  }
+  if (decoded.size() > kMaxChunkBytes) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "file_too_large", "A chunk is at most 512 KiB"));
+    return;
+  }
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      context.service->profiles().file_task_runner();
+  if (!runner) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "The file workspace is not available."));
+    return;
+  }
+  const base::FilePath profile_path = context.service->profile()->GetPath();
+  base::WeakPtr<ShuttleService> self = context.service->GetWeakPtr();
+  std::string agent_id = *agent;
+  std::string workspace_path = *path;
+  runner->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::FilePath profile_path, std::string agent,
+             std::string path, int64_t offset, std::string data, bool final) {
+            return FileWorkspace(std::move(profile_path))
+                .PutFile(agent, path, offset, data, final);
+          },
+          profile_path, agent_id, workspace_path, offset, std::move(decoded),
+          final),
+      base::BindOnce(
+          [](base::WeakPtr<ShuttleService> self,
+             scoped_refptr<base::SequencedTaskRunner> runner,
+             base::FilePath profile_path, std::string agent, std::string path,
+             ToolCallback callback, FileResult<PutResult> result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(FileFailure(result.error()));
+              return;
+            }
+            if (!self || !self->profiles().Exists(agent)) {
+              // Deleted while the chunk was written: remove any workspace the
+              // write may have recreated (runs after this task on the same
+              // file sequence).
+              runner->PostTask(
+                  FROM_HERE,
+                  base::BindOnce(&DeleteWorkspaceBlocking, profile_path,
+                                 agent));
+              std::move(callback).Run(
+                  ToolResult::Error("The agent was deleted."));
+              return;
+            }
+            std::move(callback).Run(ToolResult::Json(base::Value(
+                base::DictValue()
+                    .Set("path", result->path)
+                    .Set("size", Int64Value(result->size))
+                    .Set("final", result->final))));
+          },
+          self, runner, profile_path, agent_id, workspace_path,
+          std::move(callback)));
+}
+
+void ReadFileTool(const ToolContext& context,
+                  const base::DictValue& args,
+                  ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  const std::string* path = GetString(args, "path");
+  if (!path) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("path")));
+    return;
+  }
+  int64_t offset = 0;
+  int64_t length = static_cast<int64_t>(kMaxChunkBytes);
+  std::string error;
+  if (!GetInt64Arg(args, "offset", /*required=*/false, 0, &offset, &error) ||
+      !GetInt64Arg(args, "length", /*required=*/false,
+                   static_cast<int64_t>(kMaxChunkBytes), &length, &error)) {
+    std::move(callback).Run(ToolResult::Error(error));
+    return;
+  }
+  if (offset < 0 || length < 0) {
+    std::move(callback).Run(
+        ToolResult::ContractError("invalid_path", "Bad offset or length"));
+    return;
+  }
+  if (length > static_cast<int64_t>(kMaxChunkBytes)) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "file_too_large", "length exceeds 512 KiB"));
+    return;
+  }
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      context.service->profiles().file_task_runner();
+  if (!runner) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "The file workspace is not available."));
+    return;
+  }
+  const base::FilePath profile_path = context.service->profile()->GetPath();
+  std::string agent_id = *agent;
+  std::string workspace_path = *path;
+  runner->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::FilePath profile_path, std::string agent,
+             std::string path, int64_t offset, int64_t length) {
+            return FileWorkspace(std::move(profile_path))
+                .ReadFile(agent, path, offset, length);
+          },
+          profile_path, agent_id, workspace_path, offset, length),
+      base::BindOnce(
+          [](ToolCallback callback, FileResult<ReadResult> result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(FileFailure(result.error()));
+              return;
+            }
+            ReadResult& read = *result;
+            std::string encoded =
+                base::Base64Encode(std::string_view(read.data));
+            std::move(callback).Run(ToolResult::Json(base::Value(
+                base::DictValue()
+                    .Set("path", read.path)
+                    .Set("offset", Int64Value(read.offset))
+                    .Set("length", Int64Value(static_cast<int64_t>(
+                                       read.data.size())))
+                    .Set("size", Int64Value(read.size))
+                    .Set("eof", read.eof)
+                    .Set("data", std::move(encoded)))));
+          },
+          std::move(callback)));
+}
+
+void ListFilesTool(const ToolContext& context,
+                   const base::DictValue& args,
+                   ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  std::optional<std::string> path;
+  if (const base::Value* path_arg = args.Find("path")) {
+    if (!path_arg->is_string()) {
+      std::move(callback).Run(ToolResult::Error("path must be a string"));
+      return;
+    }
+    if (!path_arg->GetString().empty()) {
+      path = path_arg->GetString();
+    }
+  }
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      context.service->profiles().file_task_runner();
+  if (!runner) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "The file workspace is not available."));
+    return;
+  }
+  const base::FilePath profile_path = context.service->profile()->GetPath();
+  std::string agent_id = *agent;
+  runner->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::FilePath profile_path, std::string agent,
+             std::optional<std::string> path) {
+            std::optional<std::string_view> view;
+            if (path) {
+              view = *path;
+            }
+            return FileWorkspace(std::move(profile_path)).ListFiles(agent, view);
+          },
+          profile_path, agent_id, std::move(path)),
+      base::BindOnce(
+          [](ToolCallback callback,
+             FileResult<std::vector<FileEntry>> result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(FileFailure(result.error()));
+              return;
+            }
+            base::ListValue files;
+            for (const FileEntry& entry : *result) {
+              files.Append(base::DictValue()
+                               .Set("path", entry.path)
+                               .Set("size", Int64Value(entry.size)));
+            }
+            std::move(callback).Run(ToolResult::Json(base::Value(
+                base::DictValue().Set("files", std::move(files)))));
+          },
+          std::move(callback)));
+}
+
+void DeleteFileTool(const ToolContext& context,
+                    const base::DictValue& args,
+                    ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  const std::string* path = GetString(args, "path");
+  if (!path) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("path")));
+    return;
+  }
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      context.service->profiles().file_task_runner();
+  if (!runner) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "The file workspace is not available."));
+    return;
+  }
+  const base::FilePath profile_path = context.service->profile()->GetPath();
+  std::string agent_id = *agent;
+  std::string workspace_path = *path;
+  runner->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::FilePath profile_path, std::string agent,
+             std::string path) {
+            return FileWorkspace(std::move(profile_path))
+                .DeleteFile(agent, path);
+          },
+          profile_path, agent_id, workspace_path),
+      base::BindOnce(
+          [](std::string path, ToolCallback callback,
+             FileResult<bool> result) {
+            if (!result.has_value()) {
+              std::move(callback).Run(FileFailure(result.error()));
+              return;
+            }
+            std::move(callback).Run(ToolResult::Json(base::Value(
+                base::DictValue().Set("path", path).Set("deleted", true))));
+          },
+          workspace_path, std::move(callback)));
+}
+
+void ListDownloadsTool(const ToolContext& context,
+                       const base::DictValue& args,
+                       ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  std::optional<std::string> target_id;
+  if (const base::Value* target_arg = args.Find("targetId")) {
+    if (!target_arg->is_string()) {
+      std::move(callback).Run(ToolResult::Error("targetId must be a string"));
+      return;
+    }
+    if (!target_arg->GetString().empty()) {
+      target_id = target_arg->GetString();
+    }
+  }
+  base::ListValue downloads;
+  for (const DownloadInfo& info :
+       context.service->downloads().ListForAgent(*agent, target_id)) {
+    downloads.Append(DescribeDownload(info));
+  }
+  std::move(callback).Run(ToolResult::Json(
+      base::Value(base::DictValue().Set("downloads", std::move(downloads)))));
+}
+
+void GetDownloadTool(const ToolContext& context,
+                     const base::DictValue& args,
+                     ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  const std::string* download_id = GetString(args, "downloadId");
+  if (!download_id) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("downloadId")));
+    return;
+  }
+  std::optional<DownloadInfo> info =
+      context.service->downloads().GetForAgent(*agent, *download_id);
+  if (!info) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unknown_download", "Unknown download."));
+    return;
+  }
+  std::move(callback).Run(ToolResult::Json(
+      base::Value(base::DictValue().Set("download", DescribeDownload(*info)))));
+}
+
+void CancelDownloadTool(const ToolContext& context,
+                        const base::DictValue& args,
+                        ToolCallback callback) {
+  const std::string* agent = RequireAgent(context, args, callback);
+  if (!agent) {
+    return;
+  }
+  const std::string* download_id = GetString(args, "downloadId");
+  if (!download_id) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("downloadId")));
+    return;
+  }
+  bool cancelled = false;
+  std::optional<DownloadInfo> info =
+      context.service->downloads().CancelForAgent(*agent, *download_id,
+                                                  &cancelled);
+  if (!info) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unknown_download", "Unknown download."));
+    return;
+  }
+  std::move(callback).Run(ToolResult::Json(base::Value(
+      base::DictValue()
+          .Set("download", DescribeDownload(*info))
+          .Set("cancelled", cancelled))));
+}
+
+void DownloadUrlTool(const ToolContext& context,
+                     const base::DictValue& args,
+                     ToolCallback callback) {
+  std::string error;
+  content::WebContents* contents = GetLeasedTab(context, args, &error);
+  if (!contents) {
+    std::move(callback).Run(ToolResult::Error(error));
+    return;
+  }
+  const std::string* url_arg = GetString(args, "url");
+  if (!url_arg) {
+    std::move(callback).Run(ToolResult::Error(MissingArgument("url")));
+    return;
+  }
+  GURL url(*url_arg);
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "Only http and https URLs can be downloaded."));
+    return;
+  }
+  std::string start_error;
+  if (!context.service->downloads().StartDownload(contents, url,
+                                                  &start_error)) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported",
+        start_error.empty() ? "Could not start the download." : start_error));
+    return;
+  }
+  std::move(callback).Run(ToolResult::Json(base::Value(
+      base::DictValue()
+          .Set("started", true)
+          .Set("targetId", *GetString(args, "targetId"))
+          .Set("url", url.spec()))));
+}
+
 // Browser-level tools -------------------------------------------------------
 //
 // Not bound to a Profile: routed through BrowserProfileRouter, admin-only
@@ -1481,9 +1963,10 @@ constexpr BrowserTool kBrowserTools[] = {
     {"get-capabilities",
      "Capabilities of this browser: {capabilitiesVersion, isolatedProfiles: "
      "{supported, enabled}, scopedRouting, profileScopeMetadata, "
-     "bindingVersion, browserEpoch}. Public and read-only. Clients must not "
-     "attempt isolated profile operations unless supported, enabled and "
-     "scopedRouting are all true.",
+     "bindingVersion, browserEpoch, fileTools: {version, upload, download, "
+     "transfer}}. Public and read-only. Clients must not attempt isolated "
+     "profile operations unless supported, enabled and scopedRouting are all "
+     "true.",
      kBrowserNoArgs, /*admin_only=*/false, &GetCapabilitiesTool},
     {"create-browser-profile",
      "Admin only. Create a persistent isolated Chromium Profile (stopped). "
@@ -1606,6 +2089,46 @@ constexpr char kSetFingerprintArgs[] = R"json({"type":"object","properties":{
   "fingerprint":{"type":["object","null"],"description":"The ONE fingerprint persona of the browser profile, shared by every tab, agent and storage partition (not per agent). null clears it. With preset, a new persona is generated (it keeps the profile's stable identity across presets; clear it first for a new one) and the other fields override it; without preset, the other fields change the current persona. Applied profile-wide to every tab, agent and partition: user agent, client hints, Accept-Language and navigator.language(s), navigator.platform, hardwareConcurrency, deviceMemory, screen size and color depth, devicePixelRatio, and, when given, the WebGL unmasked vendor and renderer. Changes are stored for the next run. Read get-fingerprint for the active persona and pendingRestart. Not applied: canvas, audio, fonts, media, form-control locale; WebRTC is only the native IP handling policy of proxied agents/profiles, never spoofed; other workers are not covered.","additionalProperties":false,"properties":{"preset":{"type":"string","enum":["windows-chrome","macos-chrome","linux-chrome"]},"browserVersion":{"type":"string","description":"Defaults to the engine version. An explicit version must match the engine major and build."},"locale":{"type":"string","description":"e.g. en-US; languages follows unless given."},"languages":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8,"description":"navigator.languages; the first one is the locale."},"timezone":{"type":"string","description":"IANA id, e.g. Europe/Paris."},"hardwareConcurrency":{"type":"integer","description":"2-64."},"deviceMemory":{"type":"number","enum":[0.25,0.5,1,2,4,8],"description":"GB; a desktop persona needs at least 2 (smaller values are refused), 8 for an Apple Silicon Mac or more than 16 cores."},"screen":{"type":"object","additionalProperties":false,"properties":{"width":{"type":"integer"},"height":{"type":"integer"},"devicePixelRatio":{"type":"number","description":"1-4 in steps of 0.25."},"colorDepth":{"type":"integer","enum":[24,30]}}},"webgl":{"type":["object","null"],"description":"Optional. What getParameter(UNMASKED_VENDOR_WEBGL / UNMASKED_RENDERER_WEBGL) returns (WEBGL_debug_renderer_info), nothing else of WebGL (no limits, extensions, GLSL or version strings, rendering output). Chrome/ANGLE-shaped strings that must fit the os (Windows: Direct3D, macOS: Metal, Linux: OpenGL or Vulkan). Not generated by a preset: a preset clears it. null clears it.","additionalProperties":false,"properties":{"vendor":{"type":"string","description":"e.g. Google Inc. (NVIDIA)"},"renderer":{"type":"string","description":"e.g. ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"}}},"protection":{"type":["object","null"],"description":"Optional privacy protection settings (preserved across preset changes; null resets to default).","additionalProperties":false,"properties":{"level":{"type":"string","enum":["off","standard"]},"fonts":{"type":["object","null"],"additionalProperties":false,"properties":{"mode":{"type":"string","enum":["system","allowlist"]},"families":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128}}},"webrtc":{"type":"string","enum":["default","public_interface_only","disable_non_proxied_udp"]}}}}}},
   "required":["fingerprint"]})json";
 
+constexpr char kPutFileArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "path":{"type":"string","description":"Workspace-relative destination under in/, e.g. \"in/photo.jpg\". Absolute paths, \"..\", backslashes and control characters are refused; Unicode names are accepted."},
+  "offset":{"type":"integer","minimum":0,"description":"Byte offset of this chunk (default 0); continuation chunks must start at the current partial size."},
+  "data":{"type":"string","description":"Chunk bytes as base64 (at most 512 KiB decoded; \"\" for an empty chunk)."},
+  "final":{"type":"boolean","description":"Publish atomically when true (default false). Never overwrites an existing file (invalid_path)."}},
+  "required":["agent","path","data"]})json";
+
+constexpr char kReadFileArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "path":{"type":"string","description":"Workspace-relative file path under in/ or out/."},
+  "offset":{"type":"integer","minimum":0,"description":"Byte offset to read from (default 0)."},
+  "length":{"type":"integer","minimum":0,"maximum":524288,"description":"Bytes to read (default and maximum 512 KiB)."}},
+  "required":["agent","path"]})json";
+
+constexpr char kListFilesArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "path":{"type":"string","description":"Optional path under in/ or out/ (file or directory); omitted lists every file."}},
+  "required":["agent"]})json";
+
+constexpr char kDeleteFileArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "path":{"type":"string","description":"Workspace-relative regular file under in/ or out/ to delete."}},
+  "required":["agent","path"]})json";
+
+constexpr char kListDownloadsArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "targetId":{"type":"string","description":"Optional tab target id filter. Only downloads owned by this agent are ever returned."}},
+  "required":["agent"]})json";
+
+constexpr char kDownloadIdArgs[] = R"json({"type":"object","properties":{
+  "agent":{"type":"string","description":"Agent id on this Profile."},
+  "downloadId":{"type":"string","description":"Download GUID from list-downloads."}},
+  "required":["agent","downloadId"]})json";
+
+constexpr char kDownloadUrlArgs[] = R"json({"type":"object","properties":{
+  "targetId":{"type":"string","description":"Leased tab of an open session; the download uses its cookies, proxy and storage partition."},
+  "url":{"type":"string","description":"http or https URL to download (no other schemes)."}},
+  "required":["targetId","url"]})json";
+
 constexpr Tool kTools[] = {
     {"list-agents",
      "List agents: identity (name, color, avatar), persistSessionCookies, "
@@ -1702,6 +2225,56 @@ constexpr Tool kTools[] = {
      "Screenshot of a leased tab's viewport in CSS px, JPEG unless format "
      "png (also in the background). Cheaper than the screenshot page tool.",
      kCaptureArgs, &CaptureTab},
+    {"put-file",
+     "Write a base64 chunk (at most 512 KiB decoded) into the agent's private "
+     "file workspace under in/ at a byte offset; final:true publishes the "
+     "file atomically and never overwrites an existing path. Limits: 2 GiB "
+     "per file, 10 GiB per agent. Returns {path, size, final}. Errors: "
+     "invalid_path, file_not_found, file_too_large, workspace_full, "
+     "unsupported.",
+     kPutFileArgs, &PutFileTool},
+    {"read-file",
+     "Read a base64 chunk (default and maximum 512 KiB) of a workspace file "
+     "under in/ or out/ from a byte offset. Returns {path, offset, length, "
+     "size, eof, data}. Errors: invalid_path, file_not_found, "
+     "file_too_large, unsupported.",
+     kReadFileArgs, &ReadFileTool},
+    {"list-files",
+     "List the regular files of the agent's private workspace (in/ and out/, "
+     "or under an optional path) with workspace-relative paths and byte "
+     "sizes. Returns {files:[{path, size}]}. Errors: invalid_path, "
+     "file_not_found, unsupported.",
+     kListFilesArgs, &ListFilesTool},
+    {"delete-file",
+     "Delete one regular file from the agent's workspace (in/ or out/). "
+     "Never follows symlinks or deletes directories. Returns {path, "
+     "deleted:true}. Errors: invalid_path, file_not_found, unsupported.",
+     kDeleteFileArgs, &DeleteFileTool},
+    {"download-url",
+     "Start an http/https download through a leased tab's session (its "
+     "cookies, proxy and storage partition, no save dialog). The target is "
+     "the owning agent's out/ directory; Chromium safety checks still run "
+     "and dangerous files stay blocked (state blocked, never auto-opened). "
+     "Returns {started, targetId, url}. Errors: unsupported.",
+     kDownloadUrlArgs, &DownloadUrlTool},
+    {"list-downloads",
+     "List downloads owned by this agent (optional targetId filter), "
+     "including downloads started by clicks, blob URLs and POSTs. States: "
+     "pending, in_progress, complete, interrupted, cancelled, blocked. "
+     "Downloads with an unknown owner and history loaded after a restart are "
+     "never listed. Returns {downloads:[{downloadId, agent, targetId, "
+     "sessionId, url, state, filename, path, receivedBytes, totalBytes}]}.",
+     kListDownloadsArgs, &ListDownloadsTool},
+    {"get-download",
+     "Get one download owned by this agent by downloadId (GUID). A download "
+     "of another agent is unknown_download. Returns {download:{...}}. "
+     "Errors: unknown_download, unsupported.",
+     kDownloadIdArgs, &GetDownloadTool},
+    {"cancel-download",
+     "Cancel an in-progress download owned by this agent by downloadId. "
+     "Returns {download, cancelled} (cancelled is true when cancellation was "
+     "requested). Errors: unknown_download, unsupported.",
+     kDownloadIdArgs, &CancelDownloadTool},
     // CAPTCHA native detection (captcha-contract.md section 2; docs:
     // tools/shuttle/docs/MCP.md). Same access class as create-agent and
     // set-fingerprint. Handlers in captcha_tools.cc.
@@ -1944,6 +2517,22 @@ ToolResult ToolResult::Error(std::string message) {
 ToolResult ToolResult::ProfileFailure(const BrowserProfileFailure& failure) {
   base::DictValue payload =
       base::DictValue().Set("error", failure.ToValue());
+  ToolResult result;
+  result.is_error = true;
+  result.content.Append(
+      base::DictValue()
+          .Set("type", "text")
+          .Set("text", base::WriteJson(payload).value_or("{}")));
+  result.structured_content = std::move(payload);
+  return result;
+}
+
+// static
+ToolResult ToolResult::ContractError(std::string code, std::string message) {
+  base::DictValue payload = base::DictValue().Set(
+      "error", base::DictValue()
+                   .Set("code", std::move(code))
+                   .Set("message", std::move(message)));
   ToolResult result;
   result.is_error = true;
   result.content.Append(

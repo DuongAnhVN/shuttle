@@ -10,6 +10,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -272,6 +273,8 @@ class ChromeDownloadManagerDelegate
                         CheckDownloadUrlCallback callback) override;
   void GetFileMimeType(const base::FilePath& path,
                        GetFileMimeTypeCallback callback) override;
+  std::optional<base::FilePath> GetShuttleDownloadDirectory(
+      download::DownloadItem* download) override;
 
 #if BUILDFLAG(IS_ANDROID)
   virtual void OnDownloadCanceled(download::DownloadItem* download,

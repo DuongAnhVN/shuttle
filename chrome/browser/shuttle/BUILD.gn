@@ -322,6 +322,31 @@ source_set("scope_auth") {
   ]
 }
 
+# The agent file workspace (<profile>/shuttle/files/<agent>/{in,out}) and
+# upload staging. Depends on //base only so it can be unit tested alone
+# (file_workspace_unittest.cc).
+source_set("file_workspace") {
+  sources = [
+    "file_workspace.cc",
+    "file_workspace.h",
+  ]
+  public_deps = [ "//base" ]
+}
+
+# Base-only glue between the download target determiner and the Shuttle
+# download registry (download_routing.h). The download stack depends on this
+# small target to avoid a dependency cycle with :impl.
+source_set("download_routing") {
+  sources = [
+    "download_routing.cc",
+    "download_routing.h",
+  ]
+  public_deps = [
+    ":file_workspace",
+    "//base",
+  ]
+}
+
 # The browser-level router: startup Profile capture, Resolve(), create/list/
 # load/stop/delete of managed Profiles through ProfileManager, get-capabilities.
 source_set("browser_profile_router") {
@@ -343,6 +368,7 @@ source_set("browser_profile_router") {
     ":agent_persona",
     ":agent_proxy",
     ":browser_admin_auth",
+    ":file_workspace",
     ":fingerprint_persona",
     ":switches",
     "//chrome/browser:browser_process",
@@ -388,6 +414,8 @@ source_set("impl") {
     "captcha_registry.h",
     "captcha_tools.cc",
     "captcha_tools.h",
+    "download_registry.cc",
+    "download_registry.h",
     "home_tab.cc",
     "home_tab_manager.cc",
     "home_tab_manager.h",
@@ -421,6 +449,8 @@ source_set("impl") {
     ":browser_profile_registry",
     ":browser_profile_router",
     ":captcha_rules",
+    ":download_routing",
+    ":file_workspace",
     ":fingerprint_persona",
     ":managed_profile_bootstrap",
     ":pref_names",
@@ -443,6 +473,7 @@ source_set("impl") {
     "//chrome/browser/ui/tabs:tab_group",
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/tabs:tab_strip_model_observer",
+    "//components/download/public/common:public",
     "//components/keep_alive_registry",
     "//components/keyed_service/content",
     "//components/pref_registry",
@@ -483,6 +514,7 @@ source_set("unit_tests") {
   sources = [
     "browser_profile_registry_unittest.cc",
     "captcha_rules_unittest.cc",
+    "file_workspace_unittest.cc",
     "fingerprint_persona_unittest.cc",
     "scope_auth_unittest.cc",
   ]
@@ -491,6 +523,7 @@ source_set("unit_tests") {
     ":browser_owner_index",
     ":browser_profile_registry",
     ":captcha_rules",
+    ":file_workspace",
     ":fingerprint_persona",
     "//base/version_info",
     ":scope_auth",

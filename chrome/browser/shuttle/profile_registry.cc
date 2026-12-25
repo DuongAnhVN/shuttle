@@ -239,11 +239,56 @@ void DeleteThrowawayPartitionDirs(
   }
 }
 
+bool IsSafeDirName(std::string_view name) {
+  if (name.empty() || name.size() > 128 || name == "." || name == "..") {
+    return false;
+  }
+  for (unsigned char c : name) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Removes the agent file workspaces <profile>/shuttle/files/<id> for each id
+// `matches` accepts (the whole in/ and out/ trees, links removed as links).
+void DeleteWorkspaceDirs(
+    base::FilePath profile_path,
+    base::RepeatingCallback<bool(std::string_view)> matches) {
+  constexpr int kMaxWorkspaceDepth = 24;
+  base::ScopedFD files_fd = OpenProfileSubdir(profile_path, "shuttle", "files");
+  if (!files_fd.is_valid()) {
+    return;
+  }
+  for (const std::string& id : ListDir(files_fd.get())) {
+    if (IsSafeDirName(id) && matches.Run(id)) {
+      DeleteTreeAt(files_fd.get(), id, kMaxWorkspaceDepth);
+    }
+  }
+}
+
+// Removes one agent's file workspace <profile>/shuttle/files/<id>.
+void DeleteWorkspaceDir(base::FilePath profile_path, const std::string& id) {
+  if (!IsSafeDirName(id)) {
+    return;
+  }
+  constexpr int kMaxWorkspaceDepth = 24;
+  base::ScopedFD files_fd = OpenProfileSubdir(profile_path, "shuttle", "files");
+  if (!files_fd.is_valid()) {
+    return;
+  }
+  DeleteTreeAt(files_fd.get(), id, kMaxWorkspaceDepth);
+}
+
 // Both of the above, for one predicate.
 void DeleteThrowawayFiles(
     base::FilePath profile_path,
     base::RepeatingCallback<bool(std::string_view)> matches) {
   DeleteSecretDirs(profile_path, matches);
+  DeleteWorkspaceDirs(profile_path, matches);
   DeleteThrowawayPartitionDirs(profile_path, matches);
 }
 
@@ -566,17 +611,32 @@ void ProfileRegistry::Delete(const std::string& id, base::OnceClosure done) {
 
 void ProfileRegistry::Obliterate(const std::string& id,
                                  base::OnceClosure done) {
-  profile_->AsyncObliterateStoragePartition(
-      DomainFor(id),
+  // The agent's file workspace is removed first, on the file sequence (after
+  // every put-file write posted while the agent existed), then the storage
+  // partition. `done` runs after both.
+  file_task_runner_->PostTaskAndReply(
+      FROM_HERE,
+      base::BindOnce(&DeleteWorkspaceDir, profile_->GetPath(), id),
       base::BindOnce(
-          [](base::WeakPtr<ProfileRegistry> self, std::string id) {
-            if (self) {
-              self->gc_required_.insert(id);
+          [](base::WeakPtr<ProfileRegistry> self, std::string id,
+             base::OnceClosure done) {
+            if (!self) {
+              std::move(done).Run();
+              return;
             }
+            self->profile_->AsyncObliterateStoragePartition(
+                DomainFor(id),
+                base::BindOnce(
+                    [](base::WeakPtr<ProfileRegistry> self, std::string id) {
+                      if (self) {
+                        self->gc_required_.insert(id);
+                      }
+                    },
+                    self, id),
+                base::BindOnce(&ProfileRegistry::OnObliterated, self, id,
+                               std::move(done)));
           },
-          weak_factory_.GetWeakPtr(), id),
-      base::BindOnce(&ProfileRegistry::OnObliterated,
-                     weak_factory_.GetWeakPtr(), id, std::move(done)));
+          weak_factory_.GetWeakPtr(), id, std::move(done)));
 }
 
 void ProfileRegistry::OnObliterated(const std::string& id,

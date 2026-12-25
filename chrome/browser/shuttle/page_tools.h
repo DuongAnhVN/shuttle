@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/types/expected.h"
 #include "base/values.h"
+#include "chrome/browser/shuttle/file_workspace.h"
 #include "chrome/browser/shuttle/mcp_tools.h"
 
 namespace shuttle {
@@ -25,6 +27,7 @@ namespace shuttle {
 class Sidecar;
 class SessionManager;
 class ProfileRegistry;
+struct Session;
 
 // The curated page tools (snapshot, click, fill, ...) of /mcp. Each forwards
 // to the agent-browser sidecar of the tab's session. Definitions come from
@@ -75,6 +78,31 @@ class PageToolManager {
   void OnResult(PendingCall call,
                 ToolCallback callback,
                 base::expected<base::DictValue, std::string> result);
+  // upload-file: argument/origin checks, optional `multiple` probe, staging of
+  // private copies below <profile>/shuttle/staging/<session_id>, then the
+  // agent-browser upload call.
+  void CallUpload(const ToolContext& context,
+                  const Session& session,
+                  const std::string& target_id,
+                  const base::DictValue& args,
+                  ToolCallback callback);
+  void StageUpload(std::string host,
+                   std::string target_id,
+                   std::string session_id,
+                   std::string agent,
+                   std::string selector,
+                   std::vector<std::string> files,
+                   std::optional<std::string> expected_origin,
+                   ToolCallback callback);
+  void OnUploadStaged(PendingCall call,
+                      ToolCallback callback,
+                      FileResult<StageResult> staged);
+  void OnUploadResult(PendingCall call,
+                      ToolCallback callback,
+                      base::expected<base::DictValue, std::string> result);
+  // Posts deletion of <profile>/shuttle/staging/<session_id> on the file
+  // sequence (session close, failed upload, shutdown).
+  void PostStagingCleanup(const std::string& session_id);
   void SaveText(PendingCall call, ToolCallback callback, std::string text);
   // Sends a state-save / state-load call once its states directory checked out.
   void SendIfStatesDir(const base::FilePath& states_dir,

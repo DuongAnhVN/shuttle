@@ -48,7 +48,8 @@ class SessionCdpFilter
                    std::string session_id,
                    bool page_connection,
                    std::string page_target_id = std::string(),
-                   std::optional<FilterScope> scope = std::nullopt);
+                   std::optional<FilterScope> scope = std::nullopt,
+                   std::string staging_dir = std::string());
   SessionCdpFilter(const SessionCdpFilter&) = delete;
   SessionCdpFilter& operator=(const SessionCdpFilter&) = delete;
   ~SessionCdpFilter() override;
@@ -123,6 +124,9 @@ class SessionCdpFilter
   const std::string page_target_id_;
   // Set with isolated Profiles on.
   const std::optional<FilterScope> scope_;
+  // The session's upload staging directory (absolute): CDP file inputs and
+  // drag events may only name paths inside it.
+  const std::string staging_dir_;
   SendCallback to_agent_;
   SendCallback to_client_;
   base::RepeatingClosure close_;

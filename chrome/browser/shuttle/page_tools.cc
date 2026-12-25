@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -39,16 +41,21 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/shuttle/agent_browser_sidecar.h"
 #include "chrome/browser/shuttle/captcha_registry.h"
+#include "chrome/browser/shuttle/file_workspace.h"
 #include "chrome/browser/shuttle/network_access.h"
 #include "chrome/browser/shuttle/profile_registry.h"
 #include "chrome/browser/shuttle/scope_auth.h"
 #include "chrome/browser/shuttle/session_manager.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/isolated_world_ids.h"
 #include "crypto/sha2.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "skia/ext/image_operations.h"
 #include "third_party/re2/src/re2/re2.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -56,6 +63,8 @@
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/gfx/codec/jpeg_codec.h"
 #include "ui/gfx/codec/png_codec.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace shuttle {
 
@@ -142,6 +151,7 @@ bool IsMutatingTool(std::string_view tool) {
       "click",   "dblclick", "hover",  "fill",    "type",
       "press",   "select",   "check",  "uncheck", "scroll",
       "open",    "back",     "forward", "reload", "eval", "state-load",
+      "upload-file",
   };
   return std::ranges::find(kMutating, tool) != std::ranges::end(kMutating);
 }
@@ -772,6 +782,152 @@ bool IsSafeAgentId(const std::string& id) {
          id != "." && id != "..";
 }
 
+// JSON number representation for byte counts (base::DictValue::Set takes int
+// or double only; sizes can exceed INT_MAX at the 2 GiB file limit).
+base::Value Int64Value(int64_t value) {
+  if (value >= std::numeric_limits<int>::min() &&
+      value <= std::numeric_limits<int>::max()) {
+    return base::Value(static_cast<int>(value));
+  }
+  return base::Value(static_cast<double>(value));
+}
+
+// Normalizes `expectedOrigin` ("https://example.com", optionally with a
+// trailing slash) to the canonical origin serialization. Only http/https
+// origins without userinfo, path (other than "/"), query or fragment.
+std::optional<std::string> NormalizeExpectedOrigin(std::string_view raw) {
+  if (raw.empty() || raw.size() > 2048) {
+    return std::nullopt;
+  }
+  const GURL url(raw);
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || url.has_username() ||
+      url.has_password() || url.has_query() || url.has_ref() ||
+      (!url.path().empty() && url.path() != "/")) {
+    return std::nullopt;
+  }
+  const url::Origin origin = url::Origin::Create(url);
+  if (origin.opaque()) {
+    return std::nullopt;
+  }
+  return origin.Serialize();
+}
+
+// The main frame is live, committed an http/https document and its origin
+// serializes to `expected`.
+bool MainFrameHasOrigin(content::WebContents* contents,
+                        const std::string& expected) {
+  if (!contents || expected.empty()) {
+    return false;
+  }
+  content::RenderFrameHost* main = contents->GetPrimaryMainFrame();
+  if (!main || !main->IsRenderFrameLive()) {
+    return false;
+  }
+  const GURL& url = main->GetLastCommittedURL();
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+    return false;
+  }
+  const url::Origin& origin = main->GetLastCommittedOrigin();
+  if (origin.opaque()) {
+    return false;
+  }
+  return origin.Serialize() == expected;
+}
+
+// ExecuteJavaScriptInIsolatedWorld returns the script's result JSON-encoded as
+// a string in `value`; decode a string result.
+std::string StringFromJsResult(const base::Value& value) {
+  if (!value.is_string()) {
+    return std::string();
+  }
+  const std::string& raw = value.GetString();
+  std::optional<base::Value> parsed =
+      base::JSONReader::Read(raw, base::JSON_PARSE_RFC);
+  if (parsed && parsed->is_string()) {
+    return parsed->GetString();
+  }
+  return raw;
+}
+
+struct MultipleProbeState {
+  bool done = false;
+  base::OneShotTimer timer;
+  base::OnceCallback<void(bool multiple)> callback;
+};
+
+// Reads the `multiple` property of the file input matched by CSS `selector`
+// in the main frame (isolated world, bounded by a 5 s timer). Any failure
+// (missing element, not a file input, invalid selector, timeout, navigation)
+// calls back with false: upload-file treats that as not_multiple rather than
+// letting the sidecar silently truncate the file list.
+void ProbeMultipleAttribute(content::RenderFrameHost* main,
+                            const std::string& selector,
+                            base::OnceCallback<void(bool multiple)> callback) {
+  std::string quoted;
+  if (!main || !main->IsRenderFrameLive() ||
+      !base::JSONWriter::Write(base::Value(selector), &quoted)) {
+    std::move(callback).Run(false);
+    return;
+  }
+  const std::string script = base::StrCat({
+      "(() => { try { const el = document.querySelector(", quoted,
+      "); if (!el || String(el.tagName).toUpperCase() !== 'INPUT' || "
+      "String(el.type || '').toLowerCase() !== 'file') return 'missing'; "
+      "return el.multiple ? 'multiple' : 'single'; } catch (e) { return "
+      "'missing'; } })()"});
+  auto state = std::make_shared<MultipleProbeState>();
+  state->callback = std::move(callback);
+  state->timer.Start(
+      FROM_HERE, base::Seconds(5),
+      base::BindOnce(
+          [](std::shared_ptr<MultipleProbeState> state) {
+            if (state->done) {
+              return;
+            }
+            state->done = true;
+            std::move(state->callback).Run(false);
+          },
+          state));
+  main->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(script),
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(
+              [](std::shared_ptr<MultipleProbeState> state,
+                 base::Value value) {
+                if (state->done) {
+                  return;
+                }
+                state->done = true;
+                state->timer.Stop();
+                std::move(state->callback).Run(
+                    StringFromJsResult(value) == "multiple");
+              },
+              state),
+          base::Value()),
+      content::ISOLATED_WORLD_ID_CONTENT_END);
+}
+
+// Removes the private staging paths (and the staging directory itself) from a
+// sidecar error text. Full file paths become their basenames; any other
+// occurrence of the staging directory becomes "[staging]".
+std::string ScrubStagingPaths(std::string text,
+                              const std::string& staging_dir,
+                              const std::vector<std::string>& paths,
+                              const std::vector<std::string>& names) {
+  for (size_t i = 0; i < paths.size(); ++i) {
+    if (paths[i].empty()) {
+      continue;
+    }
+    const std::string replacement =
+        i < names.size() && !names[i].empty() ? names[i] : std::string("[file]");
+    base::ReplaceSubstringsAfterOffset(&text, 0, paths[i], replacement);
+  }
+  if (!staging_dir.empty()) {
+    base::ReplaceSubstringsAfterOffset(&text, 0, staging_dir, "[staging]");
+  }
+  return text;
+}
+
 }  // namespace
 
 struct PageToolManager::PendingCall {
@@ -794,6 +950,17 @@ struct PageToolManager::PendingCall {
   std::string save_regex;
   std::string agent;
   base::FilePath secrets_dir;
+  // upload-file: original host, selector and expected origin; the private
+  // staged copies (their paths are scrubbed from every result or error).
+  std::string host;
+  bool upload = false;
+  std::string upload_selector;
+  bool has_expected_origin = false;
+  std::string expected_origin;
+  std::string upload_staging_dir;
+  std::vector<std::string> upload_staging_paths;
+  std::vector<std::string> upload_names;
+  std::vector<int64_t> upload_sizes;
 };
 
 PageToolManager::PageToolManager(SessionManager* sessions,
@@ -886,13 +1053,18 @@ void PageToolManager::Call(std::string_view name,
     }
   }
 
-  if (const std::string* ab_special =
-          tool->FindDict("ab")->FindString("special");
-      ab_special && *ab_special == "state_path" &&
+  const std::string* ab_special =
+      tool->FindDict("ab") ? tool->FindDict("ab")->FindString("special")
+                           : nullptr;
+  if (ab_special && *ab_special == "state_path" &&
       registry_->IsThrowaway(session->agent)) {
     // A saved state is cookies on disk; throwaway agents keep nothing there.
     std::move(callback).Run(ToolResult::Error(
         "state-save / state-load aren't available to throwaway agents"));
+    return;
+  }
+  if (ab_special && *ab_special == "upload") {
+    CallUpload(context, *session, *target_id, args, std::move(callback));
     return;
   }
 
@@ -1044,6 +1216,10 @@ void PageToolManager::OnResult(
     PendingCall call,
     ToolCallback callback,
     base::expected<base::DictValue, std::string> result) {
+  if (call.upload) {
+    OnUploadResult(std::move(call), std::move(callback), std::move(result));
+    return;
+  }
   const bool tool_error =
       result.has_value() && result->FindBool("isError").value_or(false);
 
@@ -1122,6 +1298,299 @@ void PageToolManager::OnResult(
     }
   }
   std::move(callback).Run(std::move(out));
+}
+
+void PageToolManager::CallUpload(const ToolContext& context,
+                                 const Session& session,
+                                 const std::string& target_id,
+                                 const base::DictValue& args,
+                                 ToolCallback callback) {
+  for (const auto [key, value] : args) {
+    if (key != "targetId" && key != "selector" && key != "files" &&
+        key != "expectedOrigin") {
+      std::move(callback).Run(
+          ToolResult::Error("Unknown argument: " + std::string(key)));
+      return;
+    }
+  }
+  const std::string* selector = args.FindString("selector");
+  if (!selector || selector->empty()) {
+    std::move(callback).Run(ToolResult::Error("Missing argument: selector"));
+    return;
+  }
+  if (selector->size() > 4096) {
+    std::move(callback).Run(ToolResult::Error("selector is too long"));
+    return;
+  }
+  const base::ListValue* file_list = args.FindList("files");
+  if (!file_list || file_list->empty()) {
+    std::move(callback).Run(ToolResult::Error("Missing argument: files"));
+    return;
+  }
+  if (file_list->size() > kMaxUploadFiles) {
+    std::move(callback).Run(
+        ToolResult::Error("At most 64 files can be uploaded at once."));
+    return;
+  }
+  std::vector<std::string> files;
+  files.reserve(file_list->size());
+  for (const base::Value& value : *file_list) {
+    const std::string* path = value.GetIfString();
+    if (!path || path->empty()) {
+      std::move(callback).Run(ToolResult::Error(
+          "files must be workspace-relative paths under in/"));
+      return;
+    }
+    // Pure path validation before touching the page or the disk; the same
+    // rules are enforced again by StageForUpload.
+    std::vector<std::string> segments;
+    FileError path_error;
+    if (!ValidateWorkspacePath(*path, /*require_in=*/true,
+                               /*allow_bucket_only=*/false, &segments,
+                               &path_error)) {
+      std::move(callback).Run(ToolResult::ContractError(
+          std::string(FileErrorCodeName(path_error.code)),
+          path_error.message));
+      return;
+    }
+    files.push_back(*path);
+  }
+
+  bool has_expected_origin = false;
+  std::string expected_origin;
+  if (const base::Value* value = args.Find("expectedOrigin")) {
+    const std::string* raw = value->GetIfString();
+    if (!raw) {
+      std::move(callback).Run(
+          ToolResult::Error("expectedOrigin must be a string"));
+      return;
+    }
+    if (!raw->empty()) {
+      std::optional<std::string> normalized = NormalizeExpectedOrigin(*raw);
+      if (!normalized) {
+        std::move(callback).Run(ToolResult::ContractError(
+            "origin_mismatch",
+            "expectedOrigin must be an http or https origin."));
+        return;
+      }
+      has_expected_origin = true;
+      expected_origin = std::move(*normalized);
+    }
+  }
+
+  content::WebContents* contents = SessionManager::FindTab(target_id);
+  if (!contents ||
+      SessionManager::SessionOf(contents) != session.id ||
+      contents->GetPrimaryMainFrame() == nullptr) {
+    std::move(callback).Run(
+        ToolResult::Error("The tab is no longer leased to the session."));
+    return;
+  }
+  if (has_expected_origin &&
+      !MainFrameHasOrigin(contents, expected_origin)) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "origin_mismatch", "The page origin does not match expectedOrigin."));
+    return;
+  }
+  std::optional<std::string> expected =
+      has_expected_origin ? std::optional<std::string>(expected_origin)
+                          : std::nullopt;
+
+  if (files.size() == 1) {
+    // A single file works with @ref or CSS; the sidecar resolves the ref.
+    StageUpload(context.host, target_id, session.id, session.agent, *selector,
+                std::move(files), std::move(expected), std::move(callback));
+    return;
+  }
+
+  // Several files: the input must accept them (the sidecar would otherwise
+  // silently truncate to the first file). A @ref cannot be resolved by our
+  // own DOM probe, so it is refused rather than risking a attachment to an
+  // input that only takes one file.
+  if (!selector->empty() && selector->front() == '@') {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported",
+        "Uploading several files needs a CSS selector: a @ref cannot be "
+        "checked for the multiple attribute."));
+    return;
+  }
+  content::RenderFrameHost* main = contents->GetPrimaryMainFrame();
+  if (!main || !main->IsRenderFrameLive()) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "not_multiple",
+        "Could not verify the file input accepts multiple files."));
+    return;
+  }
+  ProbeMultipleAttribute(
+      main, *selector,
+      base::BindOnce(
+          [](base::WeakPtr<PageToolManager> self, std::string host,
+             std::string target_id, std::string session_id,
+             std::string agent, std::string selector,
+             std::vector<std::string> files,
+             std::optional<std::string> expected_origin,
+             ToolCallback callback, bool multiple) {
+            if (!self) {
+              return;
+            }
+            if (!multiple) {
+              std::move(callback).Run(ToolResult::ContractError(
+                  "not_multiple",
+                  "The file input does not accept multiple files."));
+              return;
+            }
+            self->StageUpload(host, target_id, session_id, agent, selector,
+                              std::move(files), std::move(expected_origin),
+                              std::move(callback));
+          },
+          weak_factory_.GetWeakPtr(), context.host, target_id, session.id,
+          session.agent, *selector, std::move(files), std::move(expected),
+          std::move(callback)));
+}
+
+void PageToolManager::StageUpload(std::string host,
+                                  std::string target_id,
+                                  std::string session_id,
+                                  std::string agent,
+                                  std::string selector,
+                                  std::vector<std::string> files,
+                                  std::optional<std::string> expected_origin,
+                                  ToolCallback callback) {
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      registry_ ? registry_->file_task_runner() : nullptr;
+  if (!runner) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "unsupported", "The file workspace is not available."));
+    return;
+  }
+  PendingCall call;
+  call.tool = "upload-file";
+  call.session_id = std::move(session_id);
+  call.target_id = std::move(target_id);
+  call.agent = std::move(agent);
+  call.host = std::move(host);
+  call.upload_selector = std::move(selector);
+  if (expected_origin) {
+    call.has_expected_origin = true;
+    call.expected_origin = std::move(*expected_origin);
+  }
+  const base::FilePath profile_path = profile_path_;
+  runner->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::FilePath profile_path, std::string session_id,
+             std::string agent, std::vector<std::string> files) {
+            return FileWorkspace(std::move(profile_path))
+                .StageForUpload(session_id, agent, files);
+          },
+          profile_path, call.session_id, call.agent, std::move(files)),
+      base::BindOnce(&PageToolManager::OnUploadStaged,
+                     weak_factory_.GetWeakPtr(), std::move(call),
+                     std::move(callback)));
+}
+
+void PageToolManager::OnUploadStaged(PendingCall call,
+                                     ToolCallback callback,
+                                     FileResult<StageResult> staged) {
+  if (!staged.has_value()) {
+    std::move(callback).Run(ToolResult::ContractError(
+        std::string(FileErrorCodeName(staged.error().code)),
+        staged.error().message));
+    return;
+  }
+  const Session* session = sessions_->Get(call.session_id);
+  content::WebContents* contents = SessionManager::FindTab(call.target_id);
+  const bool same_tab =
+      session && session->agent == call.agent && contents &&
+      SessionManager::SessionOf(contents) == call.session_id;
+  if (!same_tab) {
+    if (!session) {
+      // The session closed while its files were being copied: the close
+      // cleanup may have run before this copy finished, so clean up again.
+      PostStagingCleanup(call.session_id);
+    }
+    std::move(callback).Run(ToolResult::Error("The session was closed."));
+    return;
+  }
+  // Re-check the origin after the staging copy and before the sidecar gets
+  // the paths: the page may have navigated while the copy ran.
+  if (call.has_expected_origin &&
+      !MainFrameHasOrigin(contents, call.expected_origin)) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "origin_mismatch", "The page origin does not match expectedOrigin."));
+    return;
+  }
+  call.upload_staging_dir = staged->staging_dir.AsUTF8Unsafe();
+  base::ListValue ab_files;
+  for (const StagedFile& file : staged->files) {
+    call.upload_staging_paths.push_back(file.staging_path);
+    call.upload_names.push_back(file.basename);
+    call.upload_sizes.push_back(file.size);
+    ab_files.Append(file.staging_path);
+  }
+  call.ab_tool = "upload";
+  call.ab_args = base::DictValue()
+                     .Set("selector", call.upload_selector)
+                     .Set("files", std::move(ab_files));
+  call.timeout = kDefaultTimeout;
+  call.upload = true;
+  GetOrCreateSidecar(call.session_id, call.host);
+  Send(std::move(call), std::move(callback));
+}
+
+void PageToolManager::OnUploadResult(
+    PendingCall call,
+    ToolCallback callback,
+    base::expected<base::DictValue, std::string> result) {
+  const bool failed =
+      !result.has_value() || result->FindBool("isError").value_or(false);
+  if (failed) {
+    std::string message =
+        !result.has_value() ? result.error() : RawText(*result);
+    if (message.empty()) {
+      message = "Upload failed.";
+    }
+    message = ScrubStagingPaths(std::move(message), call.upload_staging_dir,
+                                call.upload_staging_paths, call.upload_names);
+    std::move(callback).Run(ToolResult::Error(std::move(message)));
+    return;
+  }
+  const Session* session = sessions_->Get(call.session_id);
+  content::WebContents* contents = SessionManager::FindTab(call.target_id);
+  const bool same_tab =
+      session && session->agent == call.agent && contents &&
+      SessionManager::SessionOf(contents) == call.session_id;
+  // The tab may have navigated between staging and attach. The page may
+  // already have read the files; the mismatch is still reported as an error.
+  if (call.has_expected_origin &&
+      (!same_tab || !MainFrameHasOrigin(contents, call.expected_origin))) {
+    std::move(callback).Run(ToolResult::ContractError(
+        "origin_mismatch",
+        "The page origin changed while the files were being attached."));
+    return;
+  }
+  base::ListValue files;
+  for (size_t i = 0; i < call.upload_names.size(); ++i) {
+    base::DictValue file;
+    file.Set("name", call.upload_names[i]);
+    file.Set("size", Int64Value(
+                         i < call.upload_sizes.size() ? call.upload_sizes[i]
+                                                      : 0));
+    files.Append(std::move(file));
+  }
+  std::move(callback).Run(ToolResult::Json(base::Value(
+      base::DictValue().Set("attached", true).Set("files", std::move(files)))));
+}
+
+void PageToolManager::PostStagingCleanup(const std::string& session_id) {
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      registry_ ? registry_->file_task_runner() : nullptr;
+  if (!runner) {
+    return;
+  }
+  runner->PostTask(FROM_HERE,
+                   base::BindOnce(&DeleteSessionStagingBlocking, profile_path_,
+                                  session_id));
 }
 
 void PageToolManager::SaveText(PendingCall call,
@@ -1216,6 +1685,9 @@ Sidecar* PageToolManager::GetOrCreateSidecar(const std::string& session_id,
 }
 
 void PageToolManager::OnSessionClosed(const std::string& session_id) {
+  // Its private upload staging goes with the session, even when no sidecar was
+  // ever started for it.
+  PostStagingCleanup(session_id);
   auto it = sidecars_.find(session_id);
   if (it == sidecars_.end()) {
     return;
@@ -1245,6 +1717,22 @@ void PageToolManager::OnSidecarClosed(Sidecar* sidecar) {
 }
 
 void PageToolManager::Shutdown() {
+  // Delete the private upload staging of every open session (and of every
+  // sidecar we know), on the file sequence before shutdown completes.
+  std::set<std::string> staging_sessions;
+  if (sessions_) {
+    for (const Session* session : sessions_->List()) {
+      if (session) {
+        staging_sessions.insert(session->id);
+      }
+    }
+  }
+  for (const auto& [id, sidecar] : sidecars_) {
+    staging_sessions.insert(id);
+  }
+  for (const std::string& id : staging_sessions) {
+    PostStagingCleanup(id);
+  }
   for (auto& [id, sidecar] : sidecars_) {
     sidecar->Kill();
   }

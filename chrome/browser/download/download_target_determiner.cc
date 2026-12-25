@@ -27,6 +27,7 @@
 #include "chrome/browser/download/download_stats.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/shuttle/download_routing.h"
 #include "chrome/browser/safe_browsing/safe_browsing_metrics_collector_factory.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/generated_resources.h"
@@ -176,6 +177,12 @@ std::wstring SanitizeDownloadFileName(std::wstring_view initial_name) {
 
 DownloadTargetDeterminerDelegate::~DownloadTargetDeterminerDelegate() = default;
 
+std::optional<base::FilePath>
+DownloadTargetDeterminerDelegate::GetShuttleDownloadDirectory(
+    download::DownloadItem* download) {
+  return std::nullopt;
+}
+
 DownloadTargetDeterminer::DownloadTargetDeterminer(
     DownloadItem* download,
     const base::FilePath& initial_virtual_path,
@@ -313,6 +320,39 @@ DownloadTargetDeterminer::Result
   // If |virtual_path_| is content URI, there is no need to prompt the user.
   no_prompt_needed |= virtual_path_.IsContentUri();
 #endif
+  // Shuttle: a download triggered by an agent's leased tab goes to that
+  // agent's private out/ directory (inside <profile>/shuttle/files/<agent>),
+  // with a sanitized name and UNIQUIFY. The path is NOT forced and no
+  // confirmation is requested, so every danger/insecure/URL check below and
+  // after still runs; only the target directory and file name are chosen
+  // here. Extensions are not notified (they could move it out of the agent's
+  // workspace). The directory is created (0700, no links) by the delegate's
+  // ReserveVirtualPath override before reservation.
+  if (!is_forced_path) {
+    if (std::optional<base::FilePath> shuttle_dir =
+            delegate_->GetShuttleDownloadDirectory(download_)) {
+      base::FilePath filename =
+          (!virtual_path_.empty() && no_prompt_needed)
+              ? virtual_path_.BaseName()
+              : GenerateFileName();
+      const std::string safe_name = shuttle::SanitizeDownloadFilename(
+          filename.AsUTF8Unsafe());
+      confirmation_reason_ = DownloadConfirmationReason::NONE;
+      conflict_action_ = DownloadPathReservationTracker::UNIQUIFY;
+      should_notify_extensions_ = false;
+      // The delegate creates the 0700 directory off the UI thread without
+      // following links (ReserveVirtualPath); the reservation must not create
+      // it with default permissions if it disappeared in between.
+      create_target_directory_ = false;
+      virtual_path_ =
+          shuttle_dir->Append(base::FilePath::FromUTF8Unsafe(safe_name));
+      containment_directory_ = *shuttle_dir;
+      RecordDownloadPathGeneration(
+          DownloadPathGenerationEvent::USE_DEFAULTL_DOWNLOAD_DIRECTORY, false);
+      DVLOG(20) << "Shuttle virtual path: " << virtual_path_.AsUTF8Unsafe();
+      return CONTINUE;
+    }
+  }
   if (!virtual_path_.empty() && no_prompt_needed && !is_forced_path) {
     // The download is being resumed and the user has already been prompted for
     // a path. Assume that it's okay to overwrite the file if there's a conflict

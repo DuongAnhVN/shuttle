@@ -51,6 +51,7 @@
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/policy/chrome_policy_blocklist_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/shuttle/download_routing.h"
 #include "chrome/browser/ui/chrome_pages.h"
 #include "chrome/browser/ui/scoped_tabbed_browser_displayer.h"
 #include "chrome/common/buildflags.h"
@@ -732,6 +733,11 @@ bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFile(
   if (path.Extension().empty()) {
     return false;
   }
+  // Agent downloads are never opened automatically, whatever the user's
+  // "always open files of this type" preferences say.
+  if (shuttle::IsShuttleOutputPath(profile_->GetPath(), path)) {
+    return false;
+  }
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
   // TODO(crbug.com/40129365): This determination is done based on |path|, while
   // ShouldOpenDownload() detects extension downloads based on the
@@ -762,6 +768,10 @@ bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFileByPolicy(
     const base::FilePath& path) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
   if (path.Extension().empty()) {
+    return false;
+  }
+  // Agent downloads are never opened automatically by policy either.
+  if (shuttle::IsShuttleOutputPath(profile_->GetPath(), path)) {
     return false;
   }
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -1292,6 +1302,17 @@ void ChromeDownloadManagerDelegate::NotifyExtensions(
                           DownloadPathReservationTracker::UNIQUIFY);
 }
 
+std::optional<base::FilePath>
+ChromeDownloadManagerDelegate::GetShuttleDownloadDirectory(
+    download::DownloadItem* download) {
+  std::optional<shuttle::ShuttleDownloadTarget> target =
+      shuttle::GetShuttleDownloadTarget(download);
+  if (!target) {
+    return std::nullopt;
+  }
+  return target->output_dir;
+}
+
 void ChromeDownloadManagerDelegate::ReserveVirtualPath(
     download::DownloadItem* download,
     const base::FilePath& virtual_path,
@@ -1301,6 +1322,66 @@ void ChromeDownloadManagerDelegate::ReserveVirtualPath(
     DownloadTargetDeterminerDelegate::ReservedPathCallback callback) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
   CHECK(!virtual_path.empty(), base::NotFatalUntil::M161);
+
+  // Shuttle: the target must be created as a private 0700 directory of this
+  // user without following links (off the UI thread), and the reservation must
+  // never fall back to the user's Downloads folder or prompt. Any failure is
+  // reported as SAME_AS_SOURCE, which cancels the download without a prompt.
+  if (std::optional<shuttle::ShuttleDownloadTarget> target =
+          shuttle::GetShuttleDownloadTarget(download)) {
+    const std::string guid = download->GetGuid();
+    const base::FilePath expected_dir = target->output_dir;
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE,
+        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+         base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
+        base::BindOnce(&shuttle::EnsureOutputDirectoryBlocking,
+                       target->profile_path, target->agent),
+        base::BindOnce(
+            [](base::WeakPtr<ChromeDownloadManagerDelegate> self,
+               std::string guid, base::FilePath expected_dir,
+               base::FilePath virtual_path, bool create_directory,
+               DownloadPathReservationTracker::FilenameConflictAction
+                   conflict_action,
+               ReservedPathCallback callback, bool ok) {
+              download::DownloadItem* item =
+                  (self && self->download_manager_)
+                      ? self->download_manager_->GetDownloadByGuid(guid)
+                      : nullptr;
+              if (!ok || !item) {
+                std::move(callback).Run(
+                    download::PathValidationResult::SAME_AS_SOURCE,
+                    base::FilePath());
+                return;
+              }
+              DownloadPathReservationTracker::GetReservedPath(
+                  item, virtual_path, expected_dir, base::FilePath(),
+                  create_directory, conflict_action,
+                  base::BindOnce(
+                      [](base::FilePath expected_dir,
+                         ReservedPathCallback callback,
+                         download::PathValidationResult result,
+                         const base::FilePath& path) {
+                        if ((result ==
+                                 download::PathValidationResult::SUCCESS ||
+                             result == download::PathValidationResult::
+                                           SUCCESS_RESOLVED_CONFLICT) &&
+                            !path.empty() &&
+                            path.DirName() == expected_dir) {
+                          std::move(callback).Run(result, path);
+                          return;
+                        }
+                        std::move(callback).Run(
+                            download::PathValidationResult::SAME_AS_SOURCE,
+                            base::FilePath());
+                      },
+                      std::move(expected_dir), std::move(callback)),
+                  expected_dir);
+            },
+            weak_ptr_factory_.GetWeakPtr(), guid, expected_dir, virtual_path,
+            create_directory, conflict_action, std::move(callback)));
+    return;
+  }
 
   base::FilePath document_dir;
   base::PathService::Get(chrome::DIR_USER_DOCUMENTS, &document_dir);
